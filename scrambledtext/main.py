@@ -33,17 +33,35 @@ import re
 import random
 import math
 import json
-from pkg_resources import resource_filename
+import warnings
+from importlib import resources
+
+__all__ = [
+    "load_example_distribs",
+    "modify_and_renormalize_probs",
+    "ProbabilityDistributions",
+    "Character",
+    "CharacterCorruptionEngine",
+    "CorruptionEngine",
+]
+
+EXAMPLE_DISTRIBS_FILE = "corruption_distribs.json"
 
 
 def load_example_distribs():
-    """ 
+    """
     Load the default corruption distributions. These distributions are based on english text from archival newspapers. Specifically the BLN600 and Overproof collections.
     See library readme for details.
+
+    Returns a dict with the keys 'character_distribution', 'conditional',
+    'substitutions' and 'insertions'.
     """
-    json_path = resource_filename('my_library', 'data.json')
-    with open(json_path, 'r') as f:
-        return json.load(f)
+    json_text = (
+        resources.files("scrambledtext")
+        .joinpath(EXAMPLE_DISTRIBS_FILE)
+        .read_text(encoding="utf-8")
+    )
+    return json.loads(json_text)
 
 
 def modify_and_renormalize_probs(conditional_probs, column, desired_value):
@@ -151,7 +169,20 @@ class ProbabilityDistributions:
         and summing these joint probabilities.
     """
 
-    def __init__(self, aligned_texts=None):
+    def __init__(self, aligned_texts=None, gap_char="@"):
+        """
+        Parameters
+        ----------
+        aligned_texts : iterable of (str, str), optional
+            Character-aligned (ground truth, noisy) pairs. Each pair must have the
+            same length, with ``gap_char`` marking positions where a character is
+            missing (a deletion in the noisy text, or an insertion in the ground truth).
+        gap_char : str, default "@"
+            The character used to mark alignment gaps. Choose a character that does
+            not occur in the real text.
+        """
+        self.gap_char = gap_char
+
         # Initialize counters
         (
             self.deletion_counts,
@@ -160,6 +191,8 @@ class ProbabilityDistributions:
             self.character_counts,
         ) = self.initialize_counters()
 
+        if aligned_texts:
+            aligned_texts = list(aligned_texts)
         if aligned_texts:
             # Update counts for all aligned text pairs
             for gt, noise in aligned_texts:
@@ -187,22 +220,31 @@ class ProbabilityDistributions:
     def update_counts(self, gt, noise):
         """
         Update counts for deletions, insertions, and substitutions based on aligned text pairs.
-        """
-        assert len(gt) == len(noise), "Aligned text pairs must have the same length."
 
-        n = len(gt)
-        i, j = 0, 0  # Pointers for gt and noise
+        Every ground truth character (correct, substituted or deleted) counts towards
+        ``character_counts``, so it is the denominator for all of that character's
+        conditional probabilities.
+        """
+        gap = getattr(self, "gap_char", "@")
+        if len(gt) != len(noise):
+            raise ValueError(
+                "Aligned text pairs must have the same length "
+                f"(got {len(gt)} and {len(noise)}). Use gap_char "
+                f"{gap!r} to mark alignment gaps."
+            )
+
         last_gt_char = ""  # Track the last valid character in gt
 
-        while i < n and j < n:
-            gt_char = gt[i]
-            noise_char = noise[j]
+        for gt_char, noise_char in zip(gt, noise):
+            if gt_char == gap and noise_char == gap:
+                continue  # Gap aligned with gap: nothing observed
 
-            if gt_char == "@":  # Insertion case
+            if gt_char == gap:  # Insertion case
                 self.insertion_counts[last_gt_char][noise_char] += 1
 
-            elif noise_char == "@":  # Deletion case
+            elif noise_char == gap:  # Deletion case
                 self.deletion_counts[gt_char] += 1
+                self.character_counts[gt_char] += 1  # Count this as a gt occurrence
 
             elif gt_char != noise_char:  # Substitution case
                 self.substitution_counts[gt_char][noise_char] += 1
@@ -213,23 +255,14 @@ class ProbabilityDistributions:
                 self.character_counts[gt_char] += 1
                 last_gt_char = gt_char  # Update last valid character
 
-            # Increment both pointers after processing the current pair
-            i += 1
-            j += 1
-
-        # Handle any remaining deletions or insertions at the end
-        while i < n and gt[i] != "@":
-            self.deletion_counts[gt[i]] += 1
-            i += 1
-        while j < n and noise[j] != "@":
-            self.insertion_counts[last_gt_char][noise[j]] += 1
-            j += 1
 
     def calculate_character_distribution(self):
         """
         Calculate the distribution of characters based on their counts.
         """
         total_characters = sum(self.character_counts.values())
+        if total_characters == 0:
+            raise ValueError("The aligned texts contain no ground truth characters.")
         character_distribution = {
             char: count / total_characters
             for char, count in sorted(self.character_counts.items())
@@ -380,8 +413,9 @@ class ProbabilityDistributions:
             "conditional": self.conditional,
             "substitutions": self.substitutions,
             "insertions": self.insertions,
+            "gap_char": getattr(self, "gap_char", "@"),
         }
-        with open(file_path, "w") as f:
+        with open(file_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=4)
 
     @classmethod
@@ -393,11 +427,23 @@ class ProbabilityDistributions:
         :param file_path: The path to the JSON file where the data is stored.
         :return: An instance of ProbabilityDistributions with the loaded data.
         """
-        with open(file_path, "r") as f:
+        with open(file_path, "r", encoding="utf-8") as f:
             data = json.load(f)
+        return cls._from_dict(data)
 
+    @classmethod
+    def load_example(cls):
+        """
+        Return a ProbabilityDistributions instance holding the bundled example
+        distributions (see ``load_example_distribs``).
+        """
+        return cls._from_dict(load_example_distribs())
+
+    @classmethod
+    def _from_dict(cls, data):
         # Create a new instance of the class without processing aligned_texts
         instance = cls.__new__(cls)
+        instance.gap_char = data.get("gap_char", "@")
 
         # Initialize the counters (this is necessary to avoid uninitialized attributes)
         (
@@ -429,10 +475,23 @@ class Character:
 
 
 class CharacterCorruptionEngine:
-    def __init__(self, conditional_probs, substitution_table, insertion_table):
+    """
+    Corrupts characters one at a time using the Markov process described in the README.
+
+    Parameters
+    ----------
+    conditional_probs, substitution_table, insertion_table : dict
+        The tables from ``ProbabilityDistributions``; each must include a 'default' entry.
+    seed : int or random.Random, optional
+        Seed or random number generator, for reproducible corruption. If omitted, a
+        new unseeded generator is used.
+    """
+
+    def __init__(self, conditional_probs, substitution_table, insertion_table, seed=None):
         self.conditional_probs = conditional_probs
         self.substitution_table = substitution_table
         self.insertion_table = insertion_table
+        self.rng = seed if isinstance(seed, random.Random) else random.Random(seed)
 
         # Ensure default options exist
         if "default" not in self.conditional_probs:
@@ -468,7 +527,7 @@ class CharacterCorruptionEngine:
 
     def choose_action(self, char):
         probs = self.conditional_probs.get(char, self.conditional_probs["default"])
-        return random.choices(
+        return self.rng.choices(
             ["Correct", "Substituted", "Deleted", "Inserted"],
             weights=[
                 probs["correct"],
@@ -484,7 +543,7 @@ class CharacterCorruptionEngine:
         )
         choices = list(sub_options.keys())
         weights = list(sub_options.values())
-        return random.choices(choices, weights=weights)[0]
+        return self.rng.choices(choices, weights=weights)[0]
 
     def insert_character(self, prev_char):
         insert_options = self.insertion_table.get(
@@ -492,18 +551,24 @@ class CharacterCorruptionEngine:
         )
         choices = list(insert_options.keys())
         weights = list(insert_options.values())
-        return random.choices(choices, weights=weights)[0]
+        return self.rng.choices(choices, weights=weights)[0]
 
     def finalize(self, char):
         return [char.current] + char.insertions
 
     def corrupt_characters(self, text):
+        """
+        Corrupt every character of ``text``.
+
+        Returns the corrupted text and the error rate, which is the number of
+        corruption operations performed (substitutions, deletions and insertions)
+        divided by the length of ``text``.
+        """
         corrupted_chars = []
         total_char_errors = 0
         total_chars = len(text)
 
         for char in text:
-            original_char = char
             corrupted_char, error_count = self.process_character(Character(char))
             corrupted_chars.extend(corrupted_char)
 
@@ -520,6 +585,21 @@ class CharacterCorruptionEngine:
 class CorruptionEngine(CharacterCorruptionEngine):
     """
     Corrupts text based on a target WER and CER, and returns the corrupted text along with the actual WER, CER, and effective CER.
+
+    The CER values returned by ``corrupt_text`` count the corruption operations the
+    process performed (substitutions, deletions and insertions). They are not the
+    edit distance between the input and output, which can be lower.
+
+    Parameters
+    ----------
+    conditional_probs, substitution_table, insertion_table : dict
+        The tables from ``ProbabilityDistributions``; each must include a 'default' entry.
+    target_wer : float, default 1
+        Fraction of words to corrupt.
+    target_cer : float, default 0.2
+        Target fraction of characters (over the whole text) to corrupt.
+    seed : int or random.Random, optional
+        Seed or random number generator, for reproducible corruption.
     """
 
     def __init__(
@@ -529,28 +609,86 @@ class CorruptionEngine(CharacterCorruptionEngine):
         insertion_table,
         target_wer=1,
         target_cer=0.2,
+        seed=None,
     ):
         # Correctly initialize the parent class
-        super().__init__(conditional_probs, substitution_table, insertion_table)
+        super().__init__(
+            conditional_probs, substitution_table, insertion_table, seed=seed
+        )
 
         self.target_wer = target_wer
         self.target_cer = target_cer
+        self._modified_probs_cache = {}
+
+    @classmethod
+    def from_distributions(cls, distributions, **kwargs):
+        """
+        Create an engine from a ``ProbabilityDistributions`` instance, or from a dict
+        such as the one returned by ``load_example_distribs``. Extra keyword arguments
+        (target_wer, target_cer, seed) are passed to the constructor.
+        """
+        if isinstance(distributions, dict):
+            tables = (
+                distributions["conditional"],
+                distributions["substitutions"],
+                distributions["insertions"],
+            )
+        else:
+            tables = (
+                distributions.conditional,
+                distributions.substitutions,
+                distributions.insertions,
+            )
+        return cls(*tables, **kwargs)
+
+    def _modified_scrambler(self, effective_correct_rate):
+        """Return a CharacterCorruptionEngine for this correct rate, caching the tables."""
+        key = round(effective_correct_rate, 12)
+        probs = self._modified_probs_cache.get(key)
+        if probs is None:
+            probs = modify_and_renormalize_probs(
+                self.conditional_probs, column="correct", desired_value=key
+            )
+            if len(self._modified_probs_cache) > 1024:
+                self._modified_probs_cache.clear()
+            self._modified_probs_cache[key] = probs
+        return CharacterCorruptionEngine(
+            probs, self.substitution_table, self.insertion_table, seed=self.rng
+        )
 
     def split_text(self, text):
         """
         Split the text into words, keeping punctuation and spaces as part of the words.
         This function ensures that spaces and punctuation are preserved in the corruption process.
+        Any whitespace at the start of the text is kept with the first word.
         """
-        return re.findall(r"\S+\s*", text)
+        return re.findall(r"\s*\S+\s*", text)
 
     def corrupt_text(self, text):
+        """
+        Corrupt ``text`` to approximately the target WER and CER.
+
+        Returns
+        -------
+        corrupted_text : str
+        actual_wer : float
+            Fraction of words selected for corruption.
+        actual_cer : float
+            Corruption operations divided by the length of the whole text.
+        effective_cer : float
+            Corruption operations divided by the length of the selected words.
+        """
         words = self.split_text(text)
-        num_words = len([word for word in words if not word.isspace()])
+        num_words = len(words)
 
         # Determine the number of words to corrupt based on the target WER
-        num_words_to_corrupt = math.ceil(self.target_wer * num_words)
-        words_to_corrupt_indices = random.sample(
-            range(len(words)), num_words_to_corrupt
+        num_words_to_corrupt = min(num_words, math.ceil(self.target_wer * num_words))
+        if num_words_to_corrupt <= 0:
+            # Nothing to corrupt (empty or whitespace-only text, or target_wer=0)
+            return text, 0, 0, 0
+
+        words_to_corrupt_indices = set(
+            self.rng.sample(range(num_words), num_words_to_corrupt)
         )
 
         # Calculate the fraction of characters that will be corrupted
@@ -560,19 +698,17 @@ class CorruptionEngine(CharacterCorruptionEngine):
 
         # Calculate the effective CER for the selected words and spaces
         effective_cer = self.target_cer / selected_fraction
+        if effective_cer > 1:
+            warnings.warn(
+                f"target_cer={self.target_cer} cannot be reached by corrupting "
+                f"{len(words_to_corrupt_indices)} of {num_words} words; the error "
+                "probability is capped at 1. Increase target_wer or lower target_cer.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
-        # Modify and renormalize probabilities based on the effective correct rate
-        effective_correct_rate = 1 - effective_cer
-        modified_conditional_probs = modify_and_renormalize_probs(
-            self.conditional_probs,
-            column="correct",
-            desired_value=effective_correct_rate,
-        )
-
-        # Initialize a new corruption engine with modified probabilities
-        modified_scrambler = CharacterCorruptionEngine(
-            modified_conditional_probs, self.substitution_table, self.insertion_table
-        )
+        # Engine using probabilities modified for the effective correct rate
+        modified_scrambler = self._modified_scrambler(1 - effective_cer)
 
         # Corrupt the selected words and track errors
         corrupted_words = []
@@ -591,7 +727,7 @@ class CorruptionEngine(CharacterCorruptionEngine):
             corrupted_words.append(corrupted_word)
 
         # Calculate the actual WER and CER
-        actual_wer = len(words_to_corrupt_indices) / num_words if num_words > 0 else 0
+        actual_wer = len(words_to_corrupt_indices) / num_words
         actual_cer = (
             total_char_errors / total_chars_count if total_chars_count > 0 else 0
         )

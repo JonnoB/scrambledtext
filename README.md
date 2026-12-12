@@ -4,7 +4,7 @@ A Python library for creating synthetic corrupted OCR text using a Markov proces
 
 # Overview
 
-The `scrambledtext` library provides tools to simulate OCR (Optical Character Recognition) errors in text by applying various types of corruptions such as character substitutions, deletions, and insertions. It uses probability distributions derived from aligned text pairs to generate realistic OCR-like errors. It is simple, containing only a handful of functions and classes, and is dependent only on libraries that come with the base installation of Python.
+The `scrambledtext` library provides tools to simulate OCR (Optical Character Recognition) errors in text by applying various types of corruptions such as character substitutions, deletions, and insertions. It uses probability distributions derived from aligned text pairs to generate realistic OCR-like errors. It is simple, containing only a handful of functions and classes, and depends only on the Python standard library (Python 3.9+).
 
 The library was developed for the paper "[Scrambled text: training Language Models to correct OCR errors using synthetic data](https://arxiv.org/abs/2409.19735)" The code for this paper can be found at [scrambledtext_analysis](https://github.com/JonnoB/scrambledtext_analysis) and [training_lms_with_synthetic_data](https://github.com/JonnoB/training_lms_with_synthetic_data)
 
@@ -38,14 +38,35 @@ The library is not available on PyPi but can be installed directly from github u
 
 There are two main ways to use the library, generating the corruption tables or corrupting text. See below for examples
 
+## Using the bundled distributions
+
+The library ships with corruption distributions learnt from English archival newspapers (the BLN600 and Overproof collections), so you can corrupt text straight away:
+
+```python
+from scrambledtext import CorruptionEngine, load_example_distribs
+
+engine = CorruptionEngine.from_distributions(
+    load_example_distribs(), target_wer=0.2, target_cer=0.05, seed=42
+)
+corrupted_text, actual_wer, actual_cer, effective_cer = engine.corrupt_text(
+    "This is a sample text to be corrupted."
+)
+```
+
+`load_example_distribs()` returns a dict with the keys `character_distribution`, `conditional`, `substitutions` and `insertions`. `ProbabilityDistributions.load_example()` returns the same data as a `ProbabilityDistributions` object.
 
 ## Calculating Corruption Probabilities
 
-```
+The aligned pairs must be character aligned: each ground truth string and its noisy version have the same length, with a gap character (`@` by default) marking where a character was deleted from the noisy text or inserted into it. If `@` appears in your real text, choose a different gap character with `ProbabilityDistributions(aligned_texts, gap_char="_")`.
+
+```python
+from scrambledtext import ProbabilityDistributions
+
 # Prepare aligned text pairs (ground truth and noisy text)
 aligned_texts = [
-    ("This is a sample.", "Th1s iz a sampl3."),
-    ("Another example.", "An0ther examp1e"),
+    ("This is a sample.", "Th1s iz a sampl3."),  # substitutions only
+    ("Another example.", "An0ther examp1e@"),    # the final '.' was deleted
+    ("Hello@ world", "Hello, world"),            # a ',' was inserted
     # ... more aligned text pairs ...
 ]
 
@@ -59,20 +80,18 @@ probs.save_to_json('probabilities.json')
 
 ## Corrupting Text
 
-```
-
+```python
 from scrambledtext import ProbabilityDistributions, CorruptionEngine
 
 # Load pre-calculated probability distributions
 probs = ProbabilityDistributions.load_from_json('probabilities.json')
 
-# Create a corruption engine
-engine = CorruptionEngine(
-    probs.conditional,
-    probs.substitutions,
-    probs.insertions,
+# Create a corruption engine (seed is optional and makes the output reproducible)
+engine = CorruptionEngine.from_distributions(
+    probs,
     target_wer=0.2,
-    target_cer=0.1
+    target_cer=0.1,
+    seed=42,
 )
 
 # Corrupt some text
@@ -85,6 +104,14 @@ print(f"Actual WER: {actual_wer:.2f}")
 print(f"Actual CER: {actual_cer:.2f}")
 print(f"Effective CER: {effective_cer:.2f}")
 
+```
+
+The reported CER values count the corruption operations performed (substitutions, deletions and insertions). `actual_cer` is relative to the whole text and `effective_cer` to the words selected for corruption. They are not the edit distance between the input and output, which can be slightly lower. If `target_cer` cannot be reached with the selected words (for example a high CER with a low WER), a `RuntimeWarning` is raised.
+
+# Running the tests
+
+```
+python -m unittest discover -s tests
 ```
 
 
