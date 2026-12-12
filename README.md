@@ -11,9 +11,11 @@ The library was developed for the paper "[Scrambled text: training Language Mode
 The library uses character-aligned parallel texts to create the conditional 1-gram transmission distributions for a Markov process. The created character transfer probabilities are 
 
 - **Correct**: The character passes through the network unchanged
-- **Substitute**: The character is substituted using the probability distribution specific to that character. If that character is not present in the conditional probability table, the mean transmission probability for the training set is used
-- **Insert**: A new character is inserted after the character currently passing through the process. The new character has a probability distribution specific to the character in the process. If that character is not present in the conditional probability table, the mean transmission probability for the training set is used
+- **Substitute**: The character is substituted using the probability distribution specific to that character
+- **Insert**: The character is kept and a run of new characters is inserted after it. Each inserted character is drawn from a distribution specific to the character before it, and after each one a continuation probability decides whether the run carries on
 - **Delete**: The character is deleted
+
+For each character the four probabilities sum to 1. Characters that are not in the tables use default values, which are weighted by how often each character occurs in the training text, so an unseen character behaves like an average character. Line breaks, carriage returns and tabs are never corrupted by default (see `protected_chars` below).
 
 A diagram of the Markov process/network is shown below
 
@@ -54,6 +56,8 @@ corrupted_text, actual_wer, actual_cer, effective_cer = engine.corrupt_text(
 ```
 
 `load_example_distribs()` returns a dict with the keys `character_distribution`, `conditional`, `substitutions` and `insertions`. `ProbabilityDistributions.load_example()` returns the same data as a `ProbabilityDistributions` object.
+
+The bundled tables were made with an earlier version of the library, so they have no continuation table; the engine then uses each inserted character's insertion probability to decide whether a run continues. Rare characters that the archival OCR often misread, such as curly quotes, accented letters and dashes, have high error rates in these tables, so modern text that uses them will see those characters corrupted more than plain letters.
 
 ## Calculating Corruption Probabilities
 
@@ -106,6 +110,15 @@ print(f"Effective CER: {effective_cer:.2f}")
 
 ```
 
+## Protected characters
+
+Characters in `protected_chars` are passed through unchanged, with nothing inserted after them. The default is `DEFAULT_PROTECTED_CHARS`, the line break, carriage return and tab, because the tables are learnt from line-aligned text and have no statistics for them. To protect other characters, or none:
+
+```python
+engine = CorruptionEngine.from_distributions(probs, protected_chars="\n\r\t|")
+engine = CorruptionEngine.from_distributions(probs, protected_chars=())
+```
+
 ## How WER and CER targeting works
 
 The defaults are `target_wer=0.2` and `target_cer=0.05`.
@@ -114,9 +127,15 @@ The defaults are `target_wer=0.2` and `target_cer=0.05`.
 2. The engine finds one factor to multiply every character's learned error probability by, so that the expected number of edits in the chosen words gives `target_cer` over the whole text. The expected edits include insertion chains, so the target is hit on average. Because every character is scaled by the same factor, characters keep their learned error rates relative to each other: a character that is often misread stays more error prone than one that rarely is. A character's error probability is capped at `MAX_ERROR_RATE` (0.99).
 3. The chosen words are corrupted with the Markov process, and the result is measured with the Levenshtein (edit) distance.
 
+At high error rates the measured CER can fall a little short of the target (about 0.18–0.19 for a target of 0.2), because neighbouring edits can overlap: a deletion next to an insertion is a single substitution in the edit distance.
+
 `actual_cer` is the edit distance divided by the length of the whole text, and `effective_cer` the edit distance divided by the length of the chosen words. If `target_cer` cannot be reached with the chosen words (for example a high CER with a low WER), a `RuntimeWarning` is raised and the maximum error rate is used.
 
 The Levenshtein functions are available as `levenshtein(a, b)` and `character_error_rate(reference, hypothesis)`, so you can measure CER without another dependency.
+
+## Saved tables
+
+`save_to_json` writes format version 2, which adds the `continuation` table. Files from earlier versions still load; they have no continuation table and are handled as described above for the bundled tables.
 
 # Running the tests
 

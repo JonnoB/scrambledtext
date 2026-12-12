@@ -35,15 +35,49 @@ class TestPackage(unittest.TestCase):
 
 class TestProbabilityDistributions(unittest.TestCase):
     def test_counts(self):
-        # a: correct x2, deleted x1; b: substituted by c x1; insertion of x after b
+        # a: correct x2, deleted x1; b: substituted by c (then x inserted), correct x1
         probs = ProbabilityDistributions([("aab@a", "a@cxa"), ("b", "b")])
         self.assertAlmostEqual(probs.conditional["a"]["delete"], 1 / 3)
         self.assertAlmostEqual(probs.conditional["a"]["correct"], 2 / 3)
         self.assertAlmostEqual(probs.conditional["b"]["substitute"], 0.5)
-        self.assertAlmostEqual(probs.conditional["b"]["insert"], 0.5)
+        # An insertion after a substitution is not counted as b's insertion
+        self.assertAlmostEqual(probs.conditional["b"]["insert"], 0.0)
+        self.assertAlmostEqual(probs.conditional["b"]["correct"], 0.5)
         self.assertEqual(probs.substitutions["b"], {"c": 1.0})
-        self.assertEqual(probs.insertions["b"], {"x": 1.0})
+        # Insertions are keyed by the previous character in the noisy text
+        self.assertEqual(probs.insertions["c"], {"x": 1.0})
 
+    def test_insertion_run_counts_once(self):
+        probs = ProbabilityDistributions([("a@@@b", "axyzb"), ("ab", "ab")])
+        # One run in two occurrences of a
+        self.assertAlmostEqual(probs.conditional["a"]["insert"], 0.5)
+        self.assertAlmostEqual(probs.conditional["a"]["correct"], 0.5)
+        self.assertEqual(probs.insertions["a"], {"x": 1.0})
+        self.assertEqual(probs.insertions["x"], {"y": 1.0})
+        self.assertEqual(probs.insertions["y"], {"z": 1.0})
+        self.assertEqual(
+            {k: probs.continuation[k] for k in "xyz"}, {"x": 1.0, "y": 1.0, "z": 0.0}
+        )
+        self.assertAlmostEqual(probs.continuation["default"], 2 / 3)
+
+    def test_gap_against_gap_does_not_break_run(self):
+        probs = ProbabilityDistributions([("a@@@b", "ax@yb")])
+        self.assertEqual(probs.continuation["x"], 1.0)
+        self.assertAlmostEqual(probs.conditional["a"]["insert"], 1.0)
+
+    def test_frequency_weighted_defaults(self):
+        # e: 9 occurrences, all correct; q: 1 occurrence, substituted
+        probs = ProbabilityDistributions([("eeeeeeeeeq", "eeeeeeeeeg")])
+        default = probs.conditional["default"]
+        self.assertAlmostEqual(default["substitute"], 0.1)
+        self.assertAlmostEqual(default["correct"], 0.9)
+        # Unseen characters are replaced by observed substitutions, not common letters
+        self.assertEqual(probs.substitutions["default"], {"g": 1.0})
+
+    def test_bundled_defaults_are_frequency_weighted(self):
+        default = load_example_distribs()["conditional"]["default"]
+        self.assertGreater(default["correct"], 0.9)
+        self.assertAlmostEqual(sum(default.values()), 1.0)
     def test_rows_sum_to_one(self):
         probs = ProbabilityDistributions([("aab", "a@b"), ("abc", "xbc")])
         for char, row in probs.conditional.items():
@@ -215,6 +249,61 @@ class TestCorruptionEngine(unittest.TestCase):
         # corrupt_characters would ignore the targets, so the engine does not offer it
         self.assertFalse(hasattr(self.engine(), "corrupt_characters"))
         self.assertNotIn("Character", scrambledtext.__all__)
+
+    def test_insertion_chain_keeps_original_character(self):
+        cond = {
+            "a": {"correct": 0, "substitute": 0, "delete": 0, "insert": 1},
+            "x": {"correct": 0, "substitute": 0, "delete": 0, "insert": 1},
+            "y": {"correct": 1, "substitute": 0, "delete": 0, "insert": 0},
+            "default": {"correct": 1, "substitute": 0, "delete": 0, "insert": 0},
+        }
+        subs = {"default": {"z": 1}}
+        ins = {"a": {"x": 1}, "x": {"y": 1}, "default": {"q": 1}}
+        engine = CharacterCorruptionEngine(cond, subs, ins, seed=0)
+        self.assertEqual(engine._corrupt("a"), "axy")
+        # With a continuation table, the chain stops where it says
+        engine = CharacterCorruptionEngine(
+            cond, subs, ins, seed=0, continuation_table={"x": 0.0, "default": 0.0}
+        )
+        self.assertEqual(engine._corrupt("a"), "ax")
+
+    def test_protected_chars_unchanged(self):
+        text = "line one\nline two\tand three\n" * 30
+        engine = self.engine(target_wer=1, target_cer=0.2, seed=0)
+        for _ in range(5):
+            out = engine.corrupt_text(text)[0]
+            self.assertEqual(out.count("\n"), text.count("\n"))
+            self.assertEqual(out.count("\t"), text.count("\t"))
+        unprotected = self.engine(target_wer=1, target_cer=0.2, seed=0, protected_chars=())
+        self.assertNotEqual(
+            [unprotected.corrupt_text(text)[0].count("\n") for _ in range(5)],
+            [text.count("\n")] * 5,
+        )
+
+    def test_learned_tables_hit_target_cer(self):
+        rng = random.Random(0)
+        pairs = []
+        for _ in range(300):
+            gt, noise = [], []
+            for ch in "the quick brown fox ":
+                r = rng.random()
+                if r < 0.03:
+                    gt.append(ch); noise.append("@")
+                elif r < 0.08:
+                    gt.append(ch); noise.append(rng.choice("1lIo0"))
+                else:
+                    gt.append(ch); noise.append(ch)
+                    if rng.random() < 0.03:
+                        n = rng.randint(1, 3)
+                        gt.extend("@" * n); noise.extend(rng.choice("~.,") for _ in range(n))
+            pairs.append(("".join(gt), "".join(noise)))
+        probs = ProbabilityDistributions(pairs)
+        for row in probs.conditional.values():
+            self.assertAlmostEqual(sum(row.values()), 1.0)
+        engine = CorruptionEngine.from_distributions(probs, target_wer=0.5, target_cer=0.1, seed=0)
+        self.assertIsNotNone(engine.continuation_table)
+        cers = [engine.corrupt_text(self.text)[2] for _ in range(30)]
+        self.assertAlmostEqual(sum(cers) / len(cers), 0.1, delta=0.02)
 
     def test_missing_default_raises(self):
         with self.assertRaises(ValueError):

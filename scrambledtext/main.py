@@ -37,6 +37,8 @@ import json
 import warnings
 from importlib import resources
 
+_NO_ERRORS = {"correct": 1.0, "substitute": 0.0, "delete": 0.0, "insert": 0.0}
+
 __all__ = [
     "load_example_distribs",
     "ProbabilityDistributions",
@@ -46,9 +48,62 @@ __all__ = [
     "character_error_rate",
     "scale_error_probs",
     "MAX_ERROR_RATE",
+    "DEFAULT_PROTECTED_CHARS",
+    "frequency_weighted_defaults",
 ]
 
 EXAMPLE_DISTRIBS_FILE = "corruption_distribs.json"
+FORMAT_VERSION = 2
+
+DEFAULT_PROTECTED_CHARS = frozenset("\n\r\t")
+"""Characters that are never corrupted by default. The bundled tables come from
+line-aligned text, so they have no statistics for line breaks or tabs."""
+
+
+def _normalise(weights):
+    total = sum(weights.values())
+    return {k: v / total for k, v in sorted(weights.items())} if total > 0 else {}
+
+
+def frequency_weighted_defaults(character_distribution, conditional, substitutions, insertions):
+    """
+    Compute 'default' table entries from the per-character tables, weighting each
+    character by how often it occurs.
+
+    Returns (conditional, substitution, insertion) defaults:
+    - conditional: the frequency-weighted average of the (normalised) rows, so an
+      unseen character has the error rate of an average character.
+    - substitution: the distribution of all substituted-in characters.
+    - insertion: the distribution of characters inserted after ground truth characters.
+    Existing 'default' entries are ignored.
+    """
+    pooled = {"correct": 0.0, "substitute": 0.0, "delete": 0.0, "insert": 0.0}
+    sub_weights = collections.defaultdict(float)
+    ins_weights = collections.defaultdict(float)
+    for char, freq in character_distribution.items():
+        row = conditional.get(char)
+        if char == "default" or row is None:
+            continue
+        total = sum(row.values())
+        if total <= 0:
+            continue
+        for key in pooled:
+            pooled[key] += freq * row[key] / total
+        for out, p in substitutions.get(char, {}).items():
+            sub_weights[out] += freq * row["substitute"] / total * p
+        for out, p in insertions.get(char, {}).items():
+            ins_weights[out] += freq * row["insert"] / total * p
+
+    default_conditional = _normalise(pooled) or dict(_NO_ERRORS)
+    default_conditional = {k: default_conditional.get(k, 0.0) for k in _NO_ERRORS}
+    fallback = _normalise(
+        {c: p for c, p in character_distribution.items() if c != "default"}
+    )
+    return (
+        default_conditional,
+        _normalise(sub_weights) or fallback,
+        _normalise(ins_weights) or fallback,
+    )
 
 
 def load_example_distribs():
@@ -92,7 +147,9 @@ class ProbabilityDistributions:
     substitutions : dict
         Conditional probability distribution of substitutions for each character.
     insertions : dict
-        Conditional probability distribution of insertions for each character.
+        Distribution of inserted characters, given the previous character in the noisy text.
+    continuation : dict
+        For each inserted character, the probability that another insertion follows it.
 
     Methods
     -------
@@ -146,13 +203,7 @@ class ProbabilityDistributions:
             )
         self.gap_char = gap_char
 
-        # Initialize counters
-        (
-            self.deletion_counts,
-            self.insertion_counts,
-            self.substitution_counts,
-            self.character_counts,
-        ) = self.initialize_counters()
+        self.initialize_counters()
 
         # Update counts for all aligned text pairs
         for gt, noise in aligned_texts:
@@ -169,21 +220,36 @@ class ProbabilityDistributions:
         self.add_default_values()
 
     def initialize_counters(self):
-        deletion_counts = collections.defaultdict(int)
-        insertion_counts = collections.defaultdict(lambda: collections.defaultdict(int))
-        substitution_counts = collections.defaultdict(
-            lambda: collections.defaultdict(int)
-        )
-        character_counts = collections.defaultdict(int)
-        return deletion_counts, insertion_counts, substitution_counts, character_counts
+        """Create empty counters for all the statistics learned from aligned text."""
+        nested = lambda: collections.defaultdict(lambda: collections.defaultdict(int))
+        self.character_counts = collections.defaultdict(int)
+        self.deletion_counts = collections.defaultdict(int)
+        self.substitution_counts = nested()
+        # Insertion runs that start after a correctly read ground truth character
+        self.insertion_run_counts = collections.defaultdict(int)
+        # Inserted characters, keyed by the previous character in the noisy text
+        self.insertion_counts = nested()
+        # How often each inserted character occurs, and how often another insertion follows it
+        self.inserted_counts = collections.defaultdict(int)
+        self.continued_counts = collections.defaultdict(int)
 
     def update_counts(self, gt, noise):
         """
-        Update counts for deletions, insertions, and substitutions based on aligned text pairs.
+        Update the counts from one aligned (ground truth, noisy) pair.
 
-        Every ground truth character (correct, substituted or deleted) counts towards
-        ``character_counts``, so it is the denominator for all of that character's
-        conditional probabilities.
+        Each ground truth character has exactly one outcome: correct, substituted or
+        deleted. A correct character can also be followed by a run of inserted
+        characters, which counts once, as an insertion, towards that character. So
+        every character's correct, substitute, delete and insert probabilities sum
+        to 1, matching the corruption process.
+
+        Inserted characters are recorded against the previous character in the noisy
+        text, which is how the engine looks them up, and each inserted character
+        records whether the run continues after it.
+
+        Runs that follow a substitution, a deletion or the start of the line add to
+        the insertion and continuation tables, but not to any character's
+        insertion probability.
         """
         gap = getattr(self, "gap_char", "@")
         if len(gt) != len(noise):
@@ -193,27 +259,41 @@ class ProbabilityDistributions:
                 f"{gap!r} to mark alignment gaps."
             )
 
-        last_gt_char = ""  # Track the last valid character in gt
+        # Drop gap-against-gap positions, where nothing was observed
+        pairs = [(g, n) for g, n in zip(gt, noise) if not (g == gap and n == gap)]
 
-        for gt_char, noise_char in zip(gt, noise):
-            if gt_char == gap and noise_char == gap:
-                continue  # Gap aligned with gap: nothing observed
+        last_gt_char = None  # Last ground truth character
+        last_outcome = None  # Its outcome: "correct", "substitute" or "delete"
+        last_output = None  # Last character written to the noisy text
+        in_run = False
 
-            if gt_char == gap:  # Insertion case
-                self.insertion_counts[last_gt_char][noise_char] += 1
+        for pos, (gt_char, noise_char) in enumerate(pairs):
+            if gt_char == gap:  # Insertion
+                if not in_run and last_outcome == "correct":
+                    self.insertion_run_counts[last_gt_char] += 1
+                in_run = True
+                if last_output is not None:
+                    self.insertion_counts[last_output][noise_char] += 1
+                self.inserted_counts[noise_char] += 1
+                if pos + 1 < len(pairs) and pairs[pos + 1][0] == gap:
+                    self.continued_counts[noise_char] += 1
+                last_output = noise_char
+                continue
 
-            elif noise_char == gap:  # Deletion case
+            in_run = False
+            self.character_counts[gt_char] += 1
+            last_gt_char = gt_char
+
+            if noise_char == gap:  # Deletion
                 self.deletion_counts[gt_char] += 1
-                self.character_counts[gt_char] += 1  # Count this as a gt occurrence
-
-            elif gt_char != noise_char:  # Substitution case
+                last_outcome = "delete"
+            elif gt_char != noise_char:  # Substitution
                 self.substitution_counts[gt_char][noise_char] += 1
-                self.character_counts[gt_char] += 1  # Count this as a gt occurrence
-                last_gt_char = gt_char  # Update last valid character
-
-            else:  # Correct character
-                self.character_counts[gt_char] += 1
-                last_gt_char = gt_char  # Update last valid character
+                last_outcome = "substitute"
+                last_output = noise_char
+            else:  # Correct
+                last_outcome = "correct"
+                last_output = noise_char
 
     def calculate_character_distribution(self):
         """
@@ -248,17 +328,12 @@ class ProbabilityDistributions:
                 if char in self.substitution_counts
                 else 0
             )
-            insert_prob = (
-                sum(self.insertion_counts[char].values()) / total_count
-                if char in self.insertion_counts
-                else 0
-            )
+            insert_prob = self.insertion_run_counts.get(char, 0) / total_count
 
-            # Correct probability is what's left after considering deletions, substitutions, and insertions
-            correct_prob = 1 - (delete_prob + substitute_prob + insert_prob)
-
-            # Ensure probabilities are within valid range [0, 1]
-            correct_prob = max(0, min(1, correct_prob))
+            # Correct probability is what's left after deletions, substitutions and insertions.
+            # The outcomes partition the character's occurrences, so this is never negative;
+            # max() only guards against rounding.
+            correct_prob = max(0.0, 1 - (delete_prob + substitute_prob + insert_prob))
 
             conditional[char] = {
                 "correct": correct_prob,
@@ -272,6 +347,9 @@ class ProbabilityDistributions:
     def generate_substitution_insertion_tables(self):
         """
         Generate the substitution and insertion tables based on observed counts.
+
+        Also sets ``self.continuation``: for each inserted character, the probability
+        that another insertion follows it.
         """
         substitutions = {}
         insertions = {}
@@ -290,34 +368,42 @@ class ProbabilityDistributions:
                 for ins_char, count in sorted(self.insertion_counts[char].items())
             }
 
+        total_inserted = sum(self.inserted_counts.values())
+        self.continuation = {
+            char: self.continued_counts.get(char, 0) / count
+            for char, count in sorted(self.inserted_counts.items())
+        }
+        self.continuation["default"] = (
+            sum(self.continued_counts.values()) / total_inserted if total_inserted else 0.0
+        )
+
         return substitutions, insertions
 
     def add_default_values(self):
         """
-        Add default values for characters not explicitly listed.
+        Add 'default' entries, used for characters that are not in the tables.
+
+        The defaults are weighted by how often each character occurs, so an unseen
+        character behaves like an average character of the training text (see
+        ``frequency_weighted_defaults``). When the insertion counts are available,
+        the default insertion distribution is the pooled distribution of every
+        inserted character.
         """
-        default_conditional = {
-            "correct": sum(d["correct"] for d in self.conditional.values())
-            / len(self.conditional),
-            "substitute": sum(d["substitute"] for d in self.conditional.values())
-            / len(self.conditional),
-            "delete": sum(d["delete"] for d in self.conditional.values())
-            / len(self.conditional),
-            "insert": sum(d["insert"] for d in self.conditional.values())
-            / len(self.conditional),
-        }
-
-        default_substitution = {
-            char: prob for char, prob in sorted(self.character_distribution.items())
-        }
-
-        default_insertion = {
-            char: prob for char, prob in sorted(self.character_distribution.items())
-        }
-
-        self.conditional["default"] = default_conditional
-        self.substitutions["default"] = default_substitution
-        self.insertions["default"] = default_insertion
+        conditional, substitution, insertion = frequency_weighted_defaults(
+            self.character_distribution,
+            self.conditional,
+            self.substitutions,
+            self.insertions,
+        )
+        total_inserted = sum(self.inserted_counts.values())
+        if total_inserted:
+            insertion = {
+                char: count / total_inserted
+                for char, count in sorted(self.inserted_counts.items())
+            }
+        self.conditional["default"] = conditional
+        self.substitutions["default"] = substitution
+        self.insertions["default"] = insertion
 
     def calculate_joint_probabilities(self):
         """
@@ -348,7 +434,9 @@ class ProbabilityDistributions:
             "conditional": self.conditional,
             "substitutions": self.substitutions,
             "insertions": self.insertions,
+            "continuation": getattr(self, "continuation", None),
             "gap_char": getattr(self, "gap_char", "@"),
+            "format_version": FORMAT_VERSION,
         }
         with open(file_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=4)
@@ -381,18 +469,16 @@ class ProbabilityDistributions:
         instance.gap_char = data.get("gap_char", "@")
 
         # Initialize the counters (this is necessary to avoid uninitialized attributes)
-        (
-            instance.deletion_counts,
-            instance.insertion_counts,
-            instance.substitution_counts,
-            instance.character_counts,
-        ) = instance.initialize_counters()
+        instance.initialize_counters()
 
         # Load the data into the instance
         instance.character_distribution = data["character_distribution"]
         instance.conditional = data["conditional"]
         instance.substitutions = data["substitutions"]
         instance.insertions = data["insertions"]
+        # Files saved before version 2 have no continuation table; the engine then
+        # uses each inserted character's insertion probability instead.
+        instance.continuation = data.get("continuation")
 
         # Add default values if they are not present in the loaded data
         if "default" not in instance.conditional:
@@ -406,7 +492,6 @@ MAX_ERROR_RATE = 0.99
 below 1 guarantees that insertion chains end."""
 
 _ACTIONS = ("Correct", "Substituted", "Deleted", "Inserted")
-_NO_ERRORS = {"correct": 1.0, "substitute": 0.0, "delete": 0.0, "insert": 0.0}
 
 
 def levenshtein(a, b):
@@ -500,6 +585,12 @@ class CharacterCorruptionEngine:
         If given, every character's error probability is multiplied by this factor
         (see ``scale_error_probs``). If omitted, the learned probabilities are used
         as they are.
+    continuation_table : dict, optional
+        For each inserted character, the probability that another insertion follows
+        (``ProbabilityDistributions.continuation``). If omitted, as for tables saved
+        before version 2, the inserted character's own insertion probability is used.
+    protected_chars : iterable of str, default DEFAULT_PROTECTED_CHARS
+        Characters that are passed through unchanged, with nothing inserted after them.
     """
 
     def __init__(
@@ -509,12 +600,16 @@ class CharacterCorruptionEngine:
         insertion_table,
         seed=None,
         error_scale=None,
+        continuation_table=None,
+        protected_chars=DEFAULT_PROTECTED_CHARS,
     ):
         self.conditional_probs = conditional_probs
         self.substitution_table = substitution_table
         self.insertion_table = insertion_table
         self.rng = seed if isinstance(seed, random.Random) else random.Random(seed)
         self.error_scale = error_scale
+        self.continuation_table = continuation_table
+        self.protected_chars = frozenset(protected_chars)
         self._scaled_probs_cache = {}
         _check_tables(conditional_probs, substitution_table, insertion_table)
 
@@ -533,11 +628,24 @@ class CharacterCorruptionEngine:
             elif char.state == "Deleted":
                 return []
             elif char.state == "Inserted":
-                inserted = self.insert_character(char.current)
+                # Each insertion is drawn given the character before it
+                previous = char.insertions[-1] if char.insertions else char.current
+                inserted = self.insert_character(previous)
                 char.insertions.append(inserted)
-                if self.choose_action(inserted) != "Inserted":
+                if not self.continues_insertion(inserted):
                     return self.finalize(char)
-            char.current = char.insertions[-1] if char.insertions else char.current
+
+    def continuation_prob(self, inserted_char):
+        """Probability that another insertion follows ``inserted_char``."""
+        if self.continuation_table is None:
+            return self.action_probs(inserted_char)["insert"]
+        p = self.continuation_table.get(inserted_char, self.continuation_table["default"])
+        return min(p, MAX_ERROR_RATE)
+
+    def continues_insertion(self, inserted_char):
+        if self.continuation_table is None:
+            return self.choose_action(inserted_char) == "Inserted"
+        return self.rng.random() < self.continuation_prob(inserted_char)
 
     def action_probs(self, char):
         """Return the (possibly scaled) correct/substitute/delete/insert probabilities for ``char``."""
@@ -584,7 +692,10 @@ class CharacterCorruptionEngine:
     def _corrupt(self, text):
         corrupted_chars = []
         for char in text:
-            corrupted_chars.extend(self.process_character(Character(char)))
+            if char in self.protected_chars:
+                corrupted_chars.append(char)
+            else:
+                corrupted_chars.extend(self.process_character(Character(char)))
         return "".join(corrupted_chars)
 
     def corrupt_characters(self, text):
@@ -622,6 +733,10 @@ class CorruptionEngine:
         Target CER over the whole text.
     seed : int or random.Random, optional
         Seed or random number generator, for reproducible corruption.
+    continuation_table : dict, optional
+        See ``CharacterCorruptionEngine``.
+    protected_chars : iterable of str, default DEFAULT_PROTECTED_CHARS
+        Characters that are never corrupted, by default line breaks and tabs.
     """
 
     _GRID_SIZE = 400
@@ -635,8 +750,14 @@ class CorruptionEngine:
         target_wer=0.2,
         target_cer=0.05,
         seed=None,
+        continuation_table=None,
+        protected_chars=DEFAULT_PROTECTED_CHARS,
     ):
         _check_tables(conditional_probs, substitution_table, insertion_table)
+        if continuation_table is not None and "default" not in continuation_table:
+            raise ValueError("continuation_table must include a 'default' entry")
+        self.continuation_table = continuation_table
+        self.protected_chars = frozenset(protected_chars)
         self.conditional_probs = conditional_probs
         self.substitution_table = substitution_table
         self.insertion_table = insertion_table
@@ -662,12 +783,15 @@ class CorruptionEngine:
                 distributions["substitutions"],
                 distributions["insertions"],
             )
+            continuation = distributions.get("continuation")
         else:
             tables = (
                 distributions.conditional,
                 distributions.substitutions,
                 distributions.insertions,
             )
+            continuation = getattr(distributions, "continuation", None)
+        kwargs.setdefault("continuation_table", continuation)
         return cls(*tables, **kwargs)
 
     # --- Planning the error scale -------------------------------------------------
@@ -698,6 +822,12 @@ class CorruptionEngine:
             self._grid_probs_cache[key] = probs
         return probs
 
+    def _continuation_prob(self, char, idx):
+        if self.continuation_table is None:
+            return self._grid_probs(char, idx)["insert"]
+        p = self.continuation_table.get(char, self.continuation_table["default"])
+        return min(p, MAX_ERROR_RATE)
+
     def _chain_length(self, char, idx):
         """Expected number of characters inserted once an insertion chain starts after ``char``."""
         key = (char, idx)
@@ -707,7 +837,7 @@ class CorruptionEngine:
             row_total = sum(row.values())
             # Probability that each inserted character is followed by another insertion
             carry_on = (
-                sum(w * self._grid_probs(x, idx)["insert"] for x, w in row.items())
+                sum(w * self._continuation_prob(x, idx) for x, w in row.items())
                 / row_total
                 if row_total > 0
                 else 0.0
@@ -813,7 +943,10 @@ class CorruptionEngine:
         # Find the error scale that gives the target CER over the whole text
         total_chars_count = len(text)
         char_counts = collections.Counter(
-            char for i in words_to_corrupt_indices for char in words[i]
+            char
+            for i in words_to_corrupt_indices
+            for char in words[i]
+            if char not in self.protected_chars
         )
         target_edits = self.target_cer * total_chars_count
         scale, expected_edits = self.plan_error_scale(char_counts, target_edits)
@@ -833,6 +966,8 @@ class CorruptionEngine:
             self.insertion_table,
             seed=self.rng,
             error_scale=scale,
+            continuation_table=self.continuation_table,
+            protected_chars=self.protected_chars,
         )
 
         # Corrupt the selected words and measure the edit distance
