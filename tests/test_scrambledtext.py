@@ -14,7 +14,6 @@ from scrambledtext import (
     scale_error_probs,
     ProbabilityDistributions,
     load_example_distribs,
-    modify_and_renormalize_probs,
 )
 
 
@@ -77,15 +76,6 @@ class TestProbabilityDistributions(unittest.TestCase):
         self.assertEqual(loaded.conditional, probs.conditional)
         self.assertEqual(loaded.substitutions, probs.substitutions)
         self.assertEqual(loaded.insertions, probs.insertions)
-
-
-class TestModifyAndRenormalize(unittest.TestCase):
-    def test_sets_column_and_renormalizes(self):
-        probs = {"a": {"correct": 0.8, "substitute": 0.1, "delete": 0.1, "insert": 0.0}}
-        out = modify_and_renormalize_probs(probs, "correct", 0.6)
-        self.assertAlmostEqual(out["a"]["correct"], 0.6)
-        self.assertAlmostEqual(out["a"]["substitute"], 0.2)
-        self.assertAlmostEqual(sum(out["a"].values()), 1.0)
 
 
 class TestLevenshtein(unittest.TestCase):

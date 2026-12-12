@@ -8,7 +8,7 @@ Key Components:
 1. ProbabilityDistributions: A class for calculating and managing probability distributions of text alignment errors.
 2. CorruptionEngine: A class for corrupting entire texts based on target Word Error Rate (WER) and Character Error Rate (CER).
 
-The library includes functions for loading example distributions, modifying probability distributions, and various utility functions for text processing.
+The library includes functions for loading example distributions, scaling error probabilities, and measuring edit distance and CER.
 
 Usage:
 1. Load or create probability distributions using ProbabilityDistributions class.
@@ -39,7 +39,6 @@ from importlib import resources
 
 __all__ = [
     "load_example_distribs",
-    "modify_and_renormalize_probs",
     "ProbabilityDistributions",
     "Character",
     "CharacterCorruptionEngine",
@@ -67,54 +66,6 @@ def load_example_distribs():
         .read_text(encoding="utf-8")
     )
     return json.loads(json_text)
-
-
-def modify_and_renormalize_probs(conditional_probs, column, desired_value):
-    """
-    Modify a specific column in the conditional probabilities to the desired value,
-    ensuring probabilities remain within [0, 1], and then renormalize so they sum to 1.
-
-    Parameters:
-    - conditional_probs: The dictionary of conditional probabilities to modify.
-    - column: The column ('correct', 'substitute', 'delete', 'insert') to modify.
-    - desired_value: The desired value for the selected column.
-
-    Returns:
-    - modified_probs: A new dictionary with the modified and renormalized probabilities.
-    """
-    modified_probs = {}
-
-    for char, probs in conditional_probs.items():
-        # Set the selected column to the desired value
-        scaled_value = max(0, min(1, desired_value))
-
-        # Calculate the remaining total for the other columns
-        remaining_total = 1 - scaled_value
-
-        # Calculate the total of the other columns before scaling
-        original_remaining_total = sum(probs[key] for key in probs if key != column)
-
-        # Renormalize the other columns
-        modified_probs[char] = {}
-        for key in probs:
-            if key == column:
-                modified_probs[char][key] = scaled_value
-            else:
-                if original_remaining_total > 0:
-                    new_value = probs[key] * remaining_total / original_remaining_total
-                else:
-                    new_value = 0  # Handle edge case where original_remaining_total might be zero
-
-                # Ensure renormalized value is within [0, 1]
-                modified_probs[char][key] = max(0, min(1, new_value))
-
-        # Final adjustment to ensure all probabilities sum to 1
-        total_prob = sum(modified_probs[char].values())
-        if total_prob != 1:
-            for key in modified_probs[char]:
-                modified_probs[char][key] = modified_probs[char][key] / total_prob
-
-    return modified_probs
 
 
 class ProbabilityDistributions:
@@ -166,9 +117,6 @@ class ProbabilityDistributions:
     load_from_json(cls, file_path)
         Loads character distribution, conditional probabilities, substitutions, and insertions
         from a JSON file and returns an instance of ProbabilityDistributions.
-    modify_and_renormalize_probs(self, column, desired_value, inplace=True)
-        Modifies a specific column in the conditional probabilities to a desired value and renormalizes
-        the probabilities.
     calculate_joint_probabilities(self)
         Calculates the joint probabilities by multiplying conditional probabilities by the character distribution
         and summing these joint probabilities.
@@ -364,30 +312,6 @@ class ProbabilityDistributions:
         self.conditional["default"] = default_conditional
         self.substitutions["default"] = default_substitution
         self.insertions["default"] = default_insertion
-
-    def modify_and_renormalize_probs(self, column, desired_value, inplace=True):
-        """
-        Modify a specific column in the class's conditional probabilities to the desired value,
-        ensuring probabilities remain within [0, 1], and then renormalize so they sum to 1.
-
-        Parameters:
-        - column: The column ('correct', 'substitute', 'delete', 'insert') to modify.
-        - desired_value: The desired value for the selected column.
-        - inplace: If True, modify the class's conditional attribute directly. If False, return a new modified dictionary.
-
-        Returns:
-        - If inplace is False, returns modified_probs: A new dictionary with the modified and renormalized probabilities.
-        """
-        modified_probs = modify_and_renormalize_probs(
-            self.conditional, column, desired_value
-        )
-
-        if inplace:
-            # Update the class attribute in place
-            self.conditional = modified_probs
-        else:
-            # Return the modified dictionary
-            return modified_probs
 
     def calculate_joint_probabilities(self):
         """
