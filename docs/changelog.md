@@ -1,0 +1,52 @@
+# Changelog
+
+## 0.2.0
+
+A review of the library fixed several bugs, made the WER and CER targets accurate, and
+added tests and documentation. **Output for a given seed and settings differs from 0.1**,
+so results will not exactly match those of the paper's code.
+
+### Breaking changes
+
+- `random.seed()` no longer controls the output. Pass `seed=` to the engine instead.
+- The defaults are now `target_wer=0.2` and `target_cer=0.05`.
+- A WER implies a minimum CER; lower targets raise a warning (see
+  [WER and CER targeting](targeting.md#wer-and-cer-are-linked)).
+- `ProbabilityDistributions` requires aligned texts; use `load_from_json` or
+  `load_example` to load saved tables.
+- `CorruptionEngine` no longer subclasses `CharacterCorruptionEngine`.
+- `modify_and_renormalize_probs` was removed; see `scale_error_probs`.
+- Python 3.10 or later is required.
+
+### Fixed
+
+- `import scrambledtext` failed on Python 3.12+ without setuptools.
+- `load_example_distribs()` pointed at a file that does not exist.
+- Deleted characters were missing from the denominator of the conditional probabilities.
+- Insertion runs were counted once per inserted character, giving probabilities above 1,
+  and an insertion after a substitution was counted twice.
+- Insertion runs of two or more characters dropped the original character.
+- `corrupt_text` crashed on empty text and on `target_wer=0`, and dropped leading
+  whitespace.
+
+### Changed
+
+- CER targeting scales each character's learned error probability by one common factor,
+  chosen from the expected number of edits, instead of giving every character the same
+  correct rate.
+- Every word chosen for corruption now changes.
+- The returned WER and CER are measured with the edit distance.
+- Tables for unseen characters are weighted by character frequency. The bundled file's
+  `default` rows were rewritten to match; its other rows are unchanged.
+
+### Added
+
+- `seed`, `protected_chars`, `CorruptionEngine.from_distributions`,
+  `ProbabilityDistributions.load_example` and `gap_char`.
+- The `continuation` table, learned from insertion runs, in save format version 2.
+- `levenshtein`, `character_error_rate` and `word_error_rate`.
+- Tests, continuous integration and this documentation.
+
+## 0.1
+
+The version used for the paper.

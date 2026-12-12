@@ -238,6 +238,20 @@ class TestCorruptionEngine(unittest.TestCase):
             out = engine.corrupt_changing("hello ")
             self.assertNotEqual(out.split(), ["hello"])
 
+    def test_defaults_do_not_warn_on_short_sentences(self):
+        # Rounding the number of words on one call is noise, not a conflict of targets
+        sentences = [
+            "It was the best of times, it was the worst of times.",
+            "The first document.",
+            "Call me Ishmael.",
+        ]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for seed in range(100):
+                engine = self.engine(seed=seed)
+                for sentence in sentences:
+                    engine.corrupt_text(sentence)
+
     def test_cer_below_minimum_warns_and_keeps_wer(self):
         engine = self.engine(target_wer=0.5, target_cer=0.02, seed=0)
         with warnings.catch_warnings(record=True) as caught:
