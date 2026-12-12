@@ -46,6 +46,7 @@ __all__ = [
     "CorruptionEngine",
     "levenshtein",
     "character_error_rate",
+    "word_error_rate",
     "scale_error_probs",
     "MAX_ERROR_RATE",
     "DEFAULT_PROTECTED_CHARS",
@@ -495,7 +496,12 @@ _ACTIONS = ("Correct", "Substituted", "Deleted", "Inserted")
 
 
 def levenshtein(a, b):
-    """Return the Levenshtein (edit) distance between strings ``a`` and ``b``."""
+    """
+    Return the Levenshtein (edit) distance between ``a`` and ``b``.
+
+    Works on any sequences, so it gives character distance for strings and word
+    distance for lists of words.
+    """
     if a == b:
         return 0
     if len(a) < len(b):
@@ -518,6 +524,15 @@ def levenshtein(a, b):
 def character_error_rate(reference, hypothesis):
     """Return the CER: the edit distance divided by the length of ``reference``."""
     return levenshtein(reference, hypothesis) / len(reference) if reference else 0.0
+
+
+def word_error_rate(reference, hypothesis):
+    """
+    Return the WER: the word-level edit distance divided by the number of words in
+    ``reference``. Words are split on whitespace.
+    """
+    ref_words, hyp_words = reference.split(), hypothesis.split()
+    return levenshtein(ref_words, hyp_words) / len(ref_words) if ref_words else 0.0
 
 
 def scale_error_probs(probs, scale, max_error_rate=MAX_ERROR_RATE):
@@ -698,6 +713,47 @@ class CharacterCorruptionEngine:
                 corrupted_chars.extend(self.process_character(Character(char)))
         return "".join(corrupted_chars)
 
+    def corrupt_changing(self, text):
+        """
+        Corrupt ``text`` given that at least one of its non-whitespace characters
+        has an error, so the word itself changes.
+
+        This samples exactly from the corruption process under that condition,
+        without retrying: the first error among the non-whitespace characters is
+        drawn with the right probability, the non-whitespace characters before it are
+        kept, and everything else is corrupted as usual (whitespace at its learned
+        rate). If no non-whitespace character can have an error, ``text`` is returned.
+        """
+        positions, weights = [], []
+        survive = 1.0  # Probability that every earlier character was kept
+        for i, char in enumerate(text):
+            if char in self.protected_chars or char.isspace():
+                continue
+            error = 1 - self.action_probs(char)["correct"]
+            if error > 0:
+                positions.append(i)
+                weights.append(survive * error)
+                survive *= 1 - error
+        if not positions:
+            return text
+
+        first = self.rng.choices(positions, weights=weights)[0]
+        probs = self.action_probs(text[first])
+        char = Character(text[first])
+        char.state = self.rng.choices(
+            _ACTIONS[1:],
+            weights=[probs["substitute"], probs["delete"], probs["insert"]],
+        )[0]
+        # Whitespace before the first error is corrupted as usual; other characters are kept
+        prefix = "".join(
+            self._corrupt(c) if c.isspace() else c for c in text[:first]
+        )
+        return (
+            prefix
+            + "".join(self.process_character(char))
+            + self._corrupt(text[first + 1 :])
+        )
+
     def corrupt_characters(self, text):
         """
         Corrupt every character of ``text``.
@@ -713,11 +769,20 @@ class CorruptionEngine:
     """
     Corrupts text based on a target WER and CER, and returns the corrupted text along with the actual WER, CER, and effective CER.
 
-    ``target_wer`` sets the fraction of words chosen for corruption. The engine then
+    ``target_wer`` sets the fraction of words that are changed: that many words are
+    chosen and each is corrupted given that it has at least one error in its
+    non-whitespace characters. Whitespace is corrupted at its learned rate, so it can
+    merge or split words; the measured WER is therefore somewhat above
+    ``target_wer`` at higher CERs (about 0.22 for a target of 0.2 at a CER of 0.05). The engine then
     finds a single factor to scale every character's learned error probability by, so
     that the expected number of edits in the chosen words gives ``target_cer`` over
     the whole text. Characters keep their learned error rates relative to each other.
-    The returned CER values are measured with the Levenshtein distance.
+    The returned WER and CER are measured with the Levenshtein distance.
+
+    Every changed word needs at least one edit, so a WER sets a minimum CER of about
+    ``target_wer`` divided by the average word length (including the following
+    space): about 0.04 for a WER of 0.2 in English. If ``target_cer`` is lower, a
+    warning is raised and the WER is kept, with about one edit per changed word.
 
     The engine caches values computed from the tables the first time it uses them,
     so do not change the tables after creating it; create a new engine instead.
@@ -728,7 +793,7 @@ class CorruptionEngine:
     conditional_probs, substitution_table, insertion_table : dict
         The tables from ``ProbabilityDistributions``; each must include a 'default' entry.
     target_wer : float, default 0.2
-        Fraction of words to corrupt.
+        Target WER: the fraction of words to change.
     target_cer : float, default 0.05
         Target CER over the whole text.
     seed : int or random.Random, optional
@@ -872,27 +937,61 @@ class CorruptionEngine:
             self._expected_edits_cache[key] = expected
         return expected
 
-    def plan_error_scale(self, char_counts, target_edits):
+    def _word_expected_edits(self, word, idx):
         """
-        Find the error scale at which the expected number of edits, for characters
-        occurring with the given counts, equals ``target_edits``.
+        Expected edits in ``word`` at grid scale ``idx``, given that at least one of
+        its non-whitespace characters has an error (see ``corrupt_changing``).
+        """
+        core_edits, space_edits, p_unchanged = 0.0, 0.0, 1.0
+        for char in word:
+            if char in self.protected_chars:
+                continue
+            if char.isspace():
+                space_edits += self._expected_edits(char, idx)
+            else:
+                core_edits += self._expected_edits(char, idx)
+                p_unchanged *= self._grid_probs(char, idx)["correct"]
+        p_changed = 1 - p_unchanged
+        if p_changed <= 0:
+            return 0.0
+        return core_edits / p_changed + space_edits
 
-        Returns the scale and the expected number of edits at that scale. If the
-        target cannot be reached, returns the largest scale.
+    def can_change(self, word):
+        """Return True if ``word`` contains a non-whitespace character that can have an error."""
+        for char in word:
+            if char in self.protected_chars or char.isspace():
+                continue
+            probs = self.conditional_probs.get(char, self.conditional_probs["default"])
+            if probs["substitute"] + probs["delete"] + probs["insert"] > 0:
+                return True
+        return False
+
+    def plan_error_scale(self, word_counts, target_edits):
+        """
+        Find the error scale at which the expected number of edits in the given words,
+        each corrupted given that it has at least one error, equals ``target_edits``.
+
+        ``word_counts`` maps each word to how many times it was chosen. Returns the
+        scale and the expected number of edits at that scale. If the target is below
+        the minimum (about one edit per word), returns the smallest scale; if it is
+        above the maximum, returns the largest.
         """
         grid = self._scale_grid()
 
         def expected(idx):
-            return sum(n * self._expected_edits(c, idx) for c, n in char_counts.items())
+            return sum(
+                n * self._word_expected_edits(w, idx) for w, n in word_counts.items()
+            )
 
-        if target_edits <= 0:
-            return 0.0, 0.0
-        top = len(grid) - 1
+        bottom, top = 1, len(grid) - 1  # Scale 0 cannot change any word
+        min_edits = expected(bottom)
+        if min_edits >= target_edits:
+            return grid[bottom], min_edits
         max_edits = expected(top)
         if max_edits < target_edits:
             return grid[top], max_edits
 
-        lo, hi = 0, top  # expected(lo) < target_edits <= expected(hi)
+        lo, hi = bottom, top  # expected(lo) < target_edits <= expected(hi)
         while hi - lo > 1:
             mid = (lo + hi) // 2
             if expected(mid) < target_edits:
@@ -913,6 +1012,34 @@ class CorruptionEngine:
         """
         return re.findall(r"\s*\S+\s*", text)
 
+    @staticmethod
+    def _word_errors(words, corrupted_words, chosen):
+        """
+        Word-level edit distance between the original and corrupted text, computed in
+        time proportional to the text length.
+
+        Words only interact when an edit to whitespace merges them, so the text is
+        split into groups at every point where both the original and the corrupted
+        word end in whitespace, and each group is compared on its own. This counts
+        the errors that were made. On heavily corrupted text it can be very slightly
+        above ``word_error_rate``, whose whole-text alignment can find coincidental
+        matches between distant words.
+        """
+        errors, start, last = 0, None, len(words) - 1
+        for i, (word, corrupted) in enumerate(zip(words, corrupted_words)):
+            if start is None:
+                if i not in chosen:
+                    continue
+                start = i
+            clean_end = word[-1:].isspace() and corrupted[-1:].isspace()
+            if clean_end or i == last:
+                errors += levenshtein(
+                    "".join(words[start : i + 1]).split(),
+                    "".join(corrupted_words[start : i + 1]).split(),
+                )
+                start = None
+        return errors
+
     def corrupt_text(self, text):
         """
         Corrupt ``text`` to approximately the target WER and CER.
@@ -921,39 +1048,57 @@ class CorruptionEngine:
         -------
         corrupted_text : str
         actual_wer : float
-            Fraction of words selected for corruption.
+            Word-level Levenshtein distance between the input and output, divided by
+            the number of words (see ``word_error_rate``).
         actual_cer : float
             Levenshtein distance between the input and output, divided by the length of the text.
         effective_cer : float
-            The same distance divided by the length of the selected words.
+            The same distance divided by the length of the chosen words.
         """
         words = self.split_text(text)
         num_words = len(words)
-
-        # Determine the number of words to corrupt based on the target WER
-        num_words_to_corrupt = min(num_words, math.ceil(self.target_wer * num_words))
-        if num_words_to_corrupt <= 0:
-            # Nothing to corrupt (empty or whitespace-only text, or target_wer=0)
+        if num_words == 0 or self.target_wer <= 0 or self.target_cer <= 0:
+            # Nothing to corrupt (empty or whitespace-only text, or a zero target)
             return text, 0, 0, 0
 
-        words_to_corrupt_indices = set(
-            self.rng.sample(range(num_words), num_words_to_corrupt)
-        )
+        # Choose the words to change. Rounding at random makes the expected number of
+        # chosen words exactly target_wer * num_words, even for short texts.
+        changeable = [i for i, word in enumerate(words) if self.can_change(word)]
+        wanted = self.target_wer * num_words
+        num_to_change = int(wanted) + (self.rng.random() < wanted - int(wanted))
+        if num_to_change > len(changeable):
+            if int(wanted) > len(changeable):
+                warnings.warn(
+                    f"target_wer={self.target_wer} cannot be reached: only "
+                    f"{len(changeable)} of {num_words} words contain characters that "
+                    "can be corrupted.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            num_to_change = len(changeable)
+        if num_to_change == 0:
+            return text, 0, 0, 0
+        chosen = set(self.rng.sample(changeable, num_to_change))
 
         # Find the error scale that gives the target CER over the whole text
         total_chars_count = len(text)
-        char_counts = collections.Counter(
-            char
-            for i in words_to_corrupt_indices
-            for char in words[i]
-            if char not in self.protected_chars
-        )
         target_edits = self.target_cer * total_chars_count
-        scale, expected_edits = self.plan_error_scale(char_counts, target_edits)
-        if expected_edits < target_edits:
+        word_counts = collections.Counter(words[i] for i in chosen)
+        scale, expected_edits = self.plan_error_scale(word_counts, target_edits)
+        if expected_edits > target_edits * (1 + 1e-9):
             warnings.warn(
-                f"target_cer={self.target_cer} cannot be reached by corrupting "
-                f"{len(words_to_corrupt_indices)} of {num_words} words; the expected "
+                f"target_cer={self.target_cer} is below the minimum for "
+                f"target_wer={self.target_wer}: changing {num_to_change} words needs at "
+                f"least one edit each, an expected CER of about "
+                f"{expected_edits / total_chars_count:.3f}. The WER is kept. "
+                "Lower target_wer or raise target_cer.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        elif expected_edits < target_edits * (1 - 1e-9):
+            warnings.warn(
+                f"target_cer={self.target_cer} cannot be reached by changing "
+                f"{num_to_change} of {num_words} words; the expected "
                 f"CER at the maximum error rate is {expected_edits / total_chars_count:.3f}. "
                 "Increase target_wer or lower target_cer.",
                 RuntimeWarning,
@@ -970,30 +1115,26 @@ class CorruptionEngine:
             protected_chars=self.protected_chars,
         )
 
-        # Corrupt the selected words and measure the edit distance
+        # Corrupt the chosen words and measure the edit distance
         corrupted_words = []
         total_char_errors = 0
-        chars_in_selected_words = 0
+        chars_in_chosen_words = 0
 
         for i, word in enumerate(words):
-            if i in words_to_corrupt_indices:
-                corrupted_word = scrambler._corrupt(word)
+            if i in chosen:
+                corrupted_word = scrambler.corrupt_changing(word)
                 total_char_errors += levenshtein(word, corrupted_word)
-                chars_in_selected_words += len(word)
+                chars_in_chosen_words += len(word)
             else:
                 corrupted_word = word  # Leave the word uncorrupted
             corrupted_words.append(corrupted_word)
 
-        # Calculate the actual WER and CER
-        actual_wer = len(words_to_corrupt_indices) / num_words
+        corrupted_text = "".join(corrupted_words)
+
+        actual_wer = self._word_errors(words, corrupted_words, chosen) / len(text.split())
         actual_cer = total_char_errors / total_chars_count
         effective_cer_value = (
-            total_char_errors / chars_in_selected_words
-            if chars_in_selected_words > 0
-            else 0
+            total_char_errors / chars_in_chosen_words if chars_in_chosen_words else 0
         )
-
-        # Join the corrupted words back into a single string
-        corrupted_text = "".join(corrupted_words)
 
         return corrupted_text, actual_wer, actual_cer, effective_cer_value

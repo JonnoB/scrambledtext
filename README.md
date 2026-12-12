@@ -93,8 +93,8 @@ probs = ProbabilityDistributions.load_from_json('probabilities.json')
 # Create a corruption engine (seed is optional and makes the output reproducible)
 engine = CorruptionEngine.from_distributions(
     probs,
-    target_wer=0.2,
-    target_cer=0.1,
+    target_wer=0.5,
+    target_cer=0.15,
     seed=42,
 )
 
@@ -123,15 +123,21 @@ engine = CorruptionEngine.from_distributions(probs, protected_chars=())
 
 The defaults are `target_wer=0.2` and `target_cer=0.05`.
 
-1. `target_wer` sets the fraction of words chosen for corruption. Each word includes its trailing whitespace, so spaces can be corrupted and words merged.
+1. `target_wer` sets the fraction of words to change, and that many words are chosen at random (rounding at random, so short texts hit the target on average). Each chosen word is corrupted given that at least one of its non-whitespace characters has an error, so every chosen word really changes. Each word includes its trailing whitespace, which is corrupted at its learned rate, so spaces can be deleted or inserted and words merged or split.
 2. The engine finds one factor to multiply every character's learned error probability by, so that the expected number of edits in the chosen words gives `target_cer` over the whole text. The expected edits include insertion chains, so the target is hit on average. Because every character is scaled by the same factor, characters keep their learned error rates relative to each other: a character that is often misread stays more error prone than one that rarely is. A character's error probability is capped at `MAX_ERROR_RATE` (0.99).
-3. The chosen words are corrupted with the Markov process, and the result is measured with the Levenshtein (edit) distance.
+3. The chosen words are corrupted with the Markov process, and the WER and CER are measured with the Levenshtein (edit) distance, at word and character level.
 
-At high error rates the measured CER can fall a little short of the target (about 0.18–0.19 for a target of 0.2), because neighbouring edits can overlap: a deletion next to an insertion is a single substitution in the edit distance.
+Things to be aware of:
 
-`actual_cer` is the edit distance divided by the length of the whole text, and `effective_cer` the edit distance divided by the length of the chosen words. If `target_cer` cannot be reached with the chosen words (for example a high CER with a low WER), a `RuntimeWarning` is raised and the maximum error rate is used.
+- **WER and CER are linked.** Every changed word needs at least one edit, so a WER sets a minimum CER of about `target_wer` divided by the average word length including its space: about 0.04 for a WER of 0.2 in English. If `target_cer` is below that, a `RuntimeWarning` is raised and the WER is kept, with about one edit per changed word. If `target_cer` is too high to reach by changing that many words, a warning is raised and the maximum error rate is used.
+- **The measured WER is a little above the target**, because edits to whitespace merge or split words, and each merge or split adds a word error. The effect grows with the CER; on English prose, a target WER of 0.2 typically gives about 0.21–0.23 at a CER of 0.05, and about 0.27–0.29 at a CER of 0.1. The returned `actual_wer` is the measured value.
+- **The measured CER can fall a little short of the target at high error rates** (about 0.18–0.19 for a target of 0.2), because neighbouring edits can overlap: a deletion next to an insertion is a single substitution in the edit distance.
+- The targets are averages. A single short text, such as one sentence, can land well away from them; over many texts or long documents the averages match.
+- A target of 0 for either WER or CER leaves the text unchanged.
 
-The Levenshtein functions are available as `levenshtein(a, b)` and `character_error_rate(reference, hypothesis)`, so you can measure CER without another dependency.
+`actual_wer` is the word-level edit distance divided by the number of words. It is computed separately for each group of words joined by merges, so it takes time proportional to the text length; on heavily corrupted text it can be very slightly above `word_error_rate(text, corrupted)`, whose whole-text alignment can find coincidental matches between distant words. `actual_cer` is the character edit distance divided by the length of the whole text, and `effective_cer` the edit distance divided by the length of the chosen words.
+
+The edit-distance functions are available as `levenshtein(a, b)`, `character_error_rate(reference, hypothesis)` and `word_error_rate(reference, hypothesis)`, so you can measure CER and WER without another dependency.
 
 ## Saved tables
 

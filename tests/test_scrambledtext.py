@@ -11,6 +11,7 @@ from scrambledtext import (
     CorruptionEngine,
     character_error_rate,
     levenshtein,
+    word_error_rate,
     scale_error_probs,
     ProbabilityDistributions,
     load_example_distribs,
@@ -131,6 +132,11 @@ class TestLevenshtein(unittest.TestCase):
             self.assertEqual(levenshtein(a, b), expected, (a, b))
             self.assertEqual(levenshtein(b, a), expected, (b, a))
 
+    def test_word_error_rate(self):
+        self.assertAlmostEqual(word_error_rate("the quick brown fox", "the quack brown fox"), 0.25)
+        self.assertAlmostEqual(word_error_rate("the quick", "thequick"), 1.0)
+        self.assertEqual(word_error_rate("", "abc"), 0.0)
+
     def test_character_error_rate(self):
         self.assertAlmostEqual(character_error_rate("abcd", "abxd"), 0.25)
         self.assertEqual(character_error_rate("", "abc"), 0.0)
@@ -202,9 +208,59 @@ class TestCorruptionEngine(unittest.TestCase):
         text = "  Hello,  world!\n New line "
         self.assertEqual("".join(self.engine().split_text(text)), text)
 
-    def test_wer_matches_target(self):
-        _, wer, _, _ = self.engine(target_wer=0.5, seed=0).corrupt_text(self.text)
-        self.assertAlmostEqual(wer, 0.5, places=2)
+    def test_wer_close_to_target(self):
+        # Every chosen word changes; merges and splits from whitespace errors push the
+        # measured WER a little above the target, more so at higher CER
+        for wer, cer, upper in [(0.1, 0.03, 0.13), (0.2, 0.05, 0.24), (0.5, 0.15, 0.6)]:
+            engine = self.engine(target_wer=wer, target_cer=cer, seed=0)
+            wers = [engine.corrupt_text(self.text)[1] for _ in range(30)]
+            mean = sum(wers) / len(wers)
+            self.assertGreaterEqual(mean, wer * 0.97, (wer, cer))
+            self.assertLessEqual(mean, upper, (wer, cer))
+
+    def test_reported_wer_is_measured(self):
+        engine = self.engine(target_wer=0.3, target_cer=0.1, seed=4)
+        for _ in range(10):
+            out, wer, _, _ = engine.corrupt_text(self.text)
+            exact = word_error_rate(self.text, out)
+            self.assertGreaterEqual(wer + 1e-12, exact)
+            self.assertAlmostEqual(wer, exact, delta=0.01)
+
+    def test_corrupt_changing_always_changes_the_word(self):
+        engine = CharacterCorruptionEngine(
+            self.distribs["conditional"],
+            self.distribs["substitutions"],
+            self.distribs["insertions"],
+            seed=0,
+            error_scale=0.01,  # errors are rare, so the condition does the work
+        )
+        for _ in range(200):
+            out = engine.corrupt_changing("hello ")
+            self.assertNotEqual(out.split(), ["hello"])
+
+    def test_cer_below_minimum_warns_and_keeps_wer(self):
+        engine = self.engine(target_wer=0.5, target_cer=0.02, seed=0)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            wers = [engine.corrupt_text(self.text)[1] for _ in range(10)]
+        self.assertTrue(any("below the minimum" in str(w.message) for w in caught))
+        self.assertGreaterEqual(sum(wers) / len(wers), 0.48)
+
+    def test_words_that_cannot_change_are_skipped(self):
+        never = {"correct": 1, "substitute": 0, "delete": 0, "insert": 0}
+        cond = {"a": never, "b": {"correct": 0.5, "substitute": 0.5, "delete": 0, "insert": 0}, "default": never}
+        engine = CorruptionEngine(
+            cond, {"default": {"c": 1}}, {"default": {"c": 1}},
+            target_wer=0.5, target_cer=0.2, seed=0,
+        )
+        out, wer, _, _ = engine.corrupt_text("aaa b aaa b")
+        self.assertEqual(out.split()[0::2], ["aaa", "aaa"])
+        self.assertAlmostEqual(wer, 0.5)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            engine.target_wer = 1.0
+            engine.corrupt_text("aaa b aaa b")
+        self.assertTrue(any("cannot be reached" in str(w.message) for w in caught))
 
     def test_defaults(self):
         engine = self.engine()
@@ -214,7 +270,7 @@ class TestCorruptionEngine(unittest.TestCase):
             engine.corrupt_text(self.text)
 
     def test_cer_close_to_target(self):
-        for wer, cer in [(0.2, 0.02), (0.2, 0.1), (0.5, 0.05), (1.0, 0.2)]:
+        for wer, cer in [(0.2, 0.05), (0.2, 0.1), (0.5, 0.15), (1.0, 0.3)]:
             engine = self.engine(target_wer=wer, target_cer=cer, seed=0)
             cers = [engine.corrupt_text(self.text)[2] for _ in range(30)]
             self.assertAlmostEqual(sum(cers) / len(cers), cer, delta=cer * 0.2, msg=(wer, cer))
@@ -269,12 +325,12 @@ class TestCorruptionEngine(unittest.TestCase):
 
     def test_protected_chars_unchanged(self):
         text = "line one\nline two\tand three\n" * 30
-        engine = self.engine(target_wer=1, target_cer=0.2, seed=0)
+        engine = self.engine(target_wer=1, target_cer=0.5, seed=0)
         for _ in range(5):
             out = engine.corrupt_text(text)[0]
             self.assertEqual(out.count("\n"), text.count("\n"))
             self.assertEqual(out.count("\t"), text.count("\t"))
-        unprotected = self.engine(target_wer=1, target_cer=0.2, seed=0, protected_chars=())
+        unprotected = self.engine(target_wer=1, target_cer=0.5, seed=0, protected_chars=())
         self.assertNotEqual(
             [unprotected.corrupt_text(text)[0].count("\n") for _ in range(5)],
             [text.count("\n")] * 5,
@@ -300,10 +356,10 @@ class TestCorruptionEngine(unittest.TestCase):
         probs = ProbabilityDistributions(pairs)
         for row in probs.conditional.values():
             self.assertAlmostEqual(sum(row.values()), 1.0)
-        engine = CorruptionEngine.from_distributions(probs, target_wer=0.5, target_cer=0.1, seed=0)
+        engine = CorruptionEngine.from_distributions(probs, target_wer=0.5, target_cer=0.15, seed=0)
         self.assertIsNotNone(engine.continuation_table)
         cers = [engine.corrupt_text(self.text)[2] for _ in range(30)]
-        self.assertAlmostEqual(sum(cers) / len(cers), 0.1, delta=0.02)
+        self.assertAlmostEqual(sum(cers) / len(cers), 0.15, delta=0.02)
 
     def test_missing_default_raises(self):
         with self.assertRaises(ValueError):
