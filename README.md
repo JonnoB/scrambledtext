@@ -106,7 +106,17 @@ print(f"Effective CER: {effective_cer:.2f}")
 
 ```
 
-The reported CER values count the corruption operations performed (substitutions, deletions and insertions). `actual_cer` is relative to the whole text and `effective_cer` to the words selected for corruption. They are not the edit distance between the input and output, which can be slightly lower. If `target_cer` cannot be reached with the selected words (for example a high CER with a low WER), a `RuntimeWarning` is raised.
+## How WER and CER targeting works
+
+The defaults are `target_wer=0.2` and `target_cer=0.05`.
+
+1. `target_wer` sets the fraction of words chosen for corruption. Each word includes its trailing whitespace, so spaces can be corrupted and words merged.
+2. The engine finds one factor to multiply every character's learned error probability by, so that the expected number of edits in the chosen words gives `target_cer` over the whole text. The expected edits include insertion chains, so the target is hit on average. Because every character is scaled by the same factor, characters keep their learned error rates relative to each other: a character that is often misread stays more error prone than one that rarely is. A character's error probability is capped at `MAX_ERROR_RATE` (0.99).
+3. The chosen words are corrupted with the Markov process, and the result is measured with the Levenshtein (edit) distance.
+
+`actual_cer` is the edit distance divided by the length of the whole text, and `effective_cer` the edit distance divided by the length of the chosen words. If `target_cer` cannot be reached with the chosen words (for example a high CER with a low WER), a `RuntimeWarning` is raised and the maximum error rate is used.
+
+The Levenshtein functions are available as `levenshtein(a, b)` and `character_error_rate(reference, hypothesis)`, so you can measure CER without another dependency.
 
 # Running the tests
 

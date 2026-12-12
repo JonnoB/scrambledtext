@@ -22,7 +22,8 @@ Example:
         distribs['substitutions'],
         distribs['insertions'],
         target_wer=0.2,
-        target_cer=0.05
+        target_cer=0.05,
+        seed=42,
     )
     corrupted_text, actual_wer, actual_cer, effective_cer = engine.corrupt_text("Your sample text here")
 
@@ -43,6 +44,10 @@ __all__ = [
     "Character",
     "CharacterCorruptionEngine",
     "CorruptionEngine",
+    "levenshtein",
+    "character_error_rate",
+    "scale_error_probs",
+    "MAX_ERROR_RATE",
 ]
 
 EXAMPLE_DISTRIBS_FILE = "corruption_distribs.json"
@@ -466,6 +471,72 @@ class ProbabilityDistributions:
         return instance
 
 
+MAX_ERROR_RATE = 0.99
+"""Upper limit on any character's total error probability once scaled. Keeping it
+below 1 guarantees that insertion chains end."""
+
+_ACTIONS = ("Correct", "Substituted", "Deleted", "Inserted")
+_NO_ERRORS = {"correct": 1.0, "substitute": 0.0, "delete": 0.0, "insert": 0.0}
+
+
+def levenshtein(a, b):
+    """Return the Levenshtein (edit) distance between strings ``a`` and ``b``."""
+    if a == b:
+        return 0
+    if len(a) < len(b):
+        a, b = b, a
+    previous = list(range(len(b) + 1))
+    for i, char_a in enumerate(a, 1):
+        current = [i]
+        for j, char_b in enumerate(b, 1):
+            current.append(
+                min(
+                    previous[j] + 1,  # deletion
+                    current[j - 1] + 1,  # insertion
+                    previous[j - 1] + (char_a != char_b),  # substitution
+                )
+            )
+        previous = current
+    return previous[-1]
+
+
+def character_error_rate(reference, hypothesis):
+    """Return the CER: the edit distance divided by the length of ``reference``."""
+    return levenshtein(reference, hypothesis) / len(reference) if reference else 0.0
+
+
+def scale_error_probs(probs, scale, max_error_rate=MAX_ERROR_RATE):
+    """
+    Scale one character's error probabilities by a common factor.
+
+    The row is first normalised so its four values sum to 1. The total error
+    probability (substitute + delete + insert) is then multiplied by ``scale`` and
+    capped at ``max_error_rate``. The split between the three error types is kept,
+    so characters keep their learned error rates relative to each other.
+
+    Parameters:
+    - probs: dict with the keys 'correct', 'substitute', 'delete' and 'insert'.
+    - scale: non-negative factor applied to the total error probability.
+    - max_error_rate: upper limit on the total error probability.
+
+    Returns:
+    - A new dict with the same keys, summing to 1.
+    """
+    errors = probs["substitute"] + probs["delete"] + probs["insert"]
+    total = probs["correct"] + errors
+    if errors <= 0 or total <= 0:
+        return dict(_NO_ERRORS)
+    error_rate = errors / total
+    new_error_rate = min(max_error_rate, error_rate * scale)
+    factor = new_error_rate / errors
+    return {
+        "correct": 1 - new_error_rate,
+        "substitute": probs["substitute"] * factor,
+        "delete": probs["delete"] * factor,
+        "insert": probs["insert"] * factor,
+    }
+
+
 class Character:
     def __init__(self, char):
         self.original = char
@@ -485,13 +556,26 @@ class CharacterCorruptionEngine:
     seed : int or random.Random, optional
         Seed or random number generator, for reproducible corruption. If omitted, a
         new unseeded generator is used.
+    error_scale : float, optional
+        If given, every character's error probability is multiplied by this factor
+        (see ``scale_error_probs``). If omitted, the learned probabilities are used
+        as they are.
     """
 
-    def __init__(self, conditional_probs, substitution_table, insertion_table, seed=None):
+    def __init__(
+        self,
+        conditional_probs,
+        substitution_table,
+        insertion_table,
+        seed=None,
+        error_scale=None,
+    ):
         self.conditional_probs = conditional_probs
         self.substitution_table = substitution_table
         self.insertion_table = insertion_table
         self.rng = seed if isinstance(seed, random.Random) else random.Random(seed)
+        self.error_scale = error_scale
+        self._scaled_probs_cache = {}
 
         # Ensure default options exist
         if "default" not in self.conditional_probs:
@@ -525,10 +609,21 @@ class CharacterCorruptionEngine:
                     return self.finalize(char), error_count
             char.current = char.insertions[-1] if char.insertions else char.current
 
+    def action_probs(self, char):
+        """Return the (possibly scaled) correct/substitute/delete/insert probabilities for ``char``."""
+        key = char if char in self.conditional_probs else "default"
+        if self.error_scale is None:
+            return self.conditional_probs[key]
+        probs = self._scaled_probs_cache.get(key)
+        if probs is None:
+            probs = scale_error_probs(self.conditional_probs[key], self.error_scale)
+            self._scaled_probs_cache[key] = probs
+        return probs
+
     def choose_action(self, char):
-        probs = self.conditional_probs.get(char, self.conditional_probs["default"])
+        probs = self.action_probs(char)
         return self.rng.choices(
-            ["Correct", "Substituted", "Deleted", "Inserted"],
+            _ACTIONS,
             weights=[
                 probs["correct"],
                 probs["substitute"],
@@ -556,59 +651,56 @@ class CharacterCorruptionEngine:
     def finalize(self, char):
         return [char.current] + char.insertions
 
+    def _corrupt(self, text):
+        corrupted_chars = []
+        for char in text:
+            corrupted_char, _ = self.process_character(Character(char))
+            corrupted_chars.extend(corrupted_char)
+        return "".join(corrupted_chars)
+
     def corrupt_characters(self, text):
         """
         Corrupt every character of ``text``.
 
-        Returns the corrupted text and the error rate, which is the number of
-        corruption operations performed (substitutions, deletions and insertions)
-        divided by the length of ``text``.
+        Returns the corrupted text and its CER: the Levenshtein distance from
+        ``text`` divided by the length of ``text``.
         """
-        corrupted_chars = []
-        total_char_errors = 0
-        total_chars = len(text)
-
-        for char in text:
-            corrupted_char, error_count = self.process_character(Character(char))
-            corrupted_chars.extend(corrupted_char)
-
-            # Increment total character errors by the error count returned from process_character
-            total_char_errors += error_count
-
-        # Calculate CER
-        corrupted_text = "".join(corrupted_chars)
-        cer = total_char_errors / total_chars if total_chars > 0 else 0
-
-        return corrupted_text, cer
+        corrupted_text = self._corrupt(text)
+        return corrupted_text, character_error_rate(text, corrupted_text)
 
 
 class CorruptionEngine(CharacterCorruptionEngine):
     """
     Corrupts text based on a target WER and CER, and returns the corrupted text along with the actual WER, CER, and effective CER.
 
-    The CER values returned by ``corrupt_text`` count the corruption operations the
-    process performed (substitutions, deletions and insertions). They are not the
-    edit distance between the input and output, which can be lower.
+    ``target_wer`` sets the fraction of words chosen for corruption. The engine then
+    finds a single factor to scale every character's learned error probability by, so
+    that the expected number of edits in the chosen words gives ``target_cer`` over
+    the whole text. Characters keep their learned error rates relative to each other.
+    The returned CER values are measured with the Levenshtein distance.
 
     Parameters
     ----------
     conditional_probs, substitution_table, insertion_table : dict
         The tables from ``ProbabilityDistributions``; each must include a 'default' entry.
-    target_wer : float, default 1
+    target_wer : float, default 0.2
         Fraction of words to corrupt.
-    target_cer : float, default 0.2
-        Target fraction of characters (over the whole text) to corrupt.
+    target_cer : float, default 0.05
+        Target CER over the whole text.
     seed : int or random.Random, optional
         Seed or random number generator, for reproducible corruption.
     """
+
+    _GRID_SIZE = 400
+    _GRID_MIN = 1e-4
 
     def __init__(
         self,
         conditional_probs,
         substitution_table,
         insertion_table,
-        target_wer=1,
-        target_cer=0.2,
+        target_wer=0.2,
+        target_cer=0.05,
         seed=None,
     ):
         # Correctly initialize the parent class
@@ -618,7 +710,10 @@ class CorruptionEngine(CharacterCorruptionEngine):
 
         self.target_wer = target_wer
         self.target_cer = target_cer
-        self._modified_probs_cache = {}
+        self._grid = None
+        self._expected_edits_cache = {}
+        self._chain_length_cache = {}
+        self._grid_probs_cache = {}
 
     @classmethod
     def from_distributions(cls, distributions, **kwargs):
@@ -641,20 +736,110 @@ class CorruptionEngine(CharacterCorruptionEngine):
             )
         return cls(*tables, **kwargs)
 
-    def _modified_scrambler(self, effective_correct_rate):
-        """Return a CharacterCorruptionEngine for this correct rate, caching the tables."""
-        key = round(effective_correct_rate, 12)
-        probs = self._modified_probs_cache.get(key)
+    # --- Planning the error scale -------------------------------------------------
+
+    def _scale_grid(self):
+        """Scales to search over: 0, then log-spaced up to where every character is capped."""
+        if self._grid is None:
+            error_rates = []
+            for probs in self.conditional_probs.values():
+                errors = probs["substitute"] + probs["delete"] + probs["insert"]
+                total = probs["correct"] + errors
+                if errors > 0 and total > 0:
+                    error_rates.append(errors / total)
+            k_max = MAX_ERROR_RATE / min(error_rates) if error_rates else 1.0
+            k_max = max(k_max, 1.0)
+            k_min = min(self._GRID_MIN, k_max)
+            n = self._GRID_SIZE
+            self._grid = [0.0] + [
+                k_min * (k_max / k_min) ** (i / (n - 1)) for i in range(n)
+            ]
+        return self._grid
+
+    def _grid_probs(self, char, idx):
+        key = (char if char in self.conditional_probs else "default", idx)
+        probs = self._grid_probs_cache.get(key)
         if probs is None:
-            probs = modify_and_renormalize_probs(
-                self.conditional_probs, column="correct", desired_value=key
+            probs = scale_error_probs(self.conditional_probs[key[0]], self._grid[idx])
+            self._grid_probs_cache[key] = probs
+        return probs
+
+    def _chain_length(self, char, idx):
+        """Expected number of characters inserted once an insertion chain starts after ``char``."""
+        key = (char, idx)
+        length = self._chain_length_cache.get(key)
+        if length is None:
+            row = self.insertion_table.get(char, self.insertion_table["default"])
+            row_total = sum(row.values())
+            # Probability that each inserted character is followed by another insertion
+            carry_on = (
+                sum(w * self._grid_probs(x, idx)["insert"] for x, w in row.items())
+                / row_total
+                if row_total > 0
+                else 0.0
             )
-            if len(self._modified_probs_cache) > 1024:
-                self._modified_probs_cache.clear()
-            self._modified_probs_cache[key] = probs
-        return CharacterCorruptionEngine(
-            probs, self.substitution_table, self.insertion_table, seed=self.rng
-        )
+            length = 1 / (1 - min(carry_on, MAX_ERROR_RATE))
+            self._chain_length_cache[key] = length
+        return length
+
+    def _expected_edits(self, char, idx):
+        """Expected number of edits made to ``char`` at grid scale ``idx``."""
+        key = (char, idx)
+        expected = self._expected_edits_cache.get(key)
+        if expected is None:
+            probs = self._grid_probs(char, idx)
+            row = self.substitution_table.get(char, self.substitution_table["default"])
+            row_total = sum(row.values())
+            # Expected insertions that follow a substitution
+            after_substitution = (
+                sum(
+                    w * self._grid_probs(s, idx)["insert"] * self._chain_length(s, idx)
+                    for s, w in row.items()
+                )
+                / row_total
+                if row_total > 0
+                else 0.0
+            )
+            expected = (
+                probs["delete"]
+                + probs["substitute"] * (1 + after_substitution)
+                + probs["insert"] * self._chain_length(char, idx)
+            )
+            self._expected_edits_cache[key] = expected
+        return expected
+
+    def plan_error_scale(self, char_counts, target_edits):
+        """
+        Find the error scale at which the expected number of edits, for characters
+        occurring with the given counts, equals ``target_edits``.
+
+        Returns the scale and the expected number of edits at that scale. If the
+        target cannot be reached, returns the largest scale.
+        """
+        grid = self._scale_grid()
+
+        def expected(idx):
+            return sum(n * self._expected_edits(c, idx) for c, n in char_counts.items())
+
+        if target_edits <= 0:
+            return 0.0, 0.0
+        top = len(grid) - 1
+        max_edits = expected(top)
+        if max_edits < target_edits:
+            return grid[top], max_edits
+
+        lo, hi = 0, top  # expected(lo) < target_edits <= expected(hi)
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if expected(mid) < target_edits:
+                lo = mid
+            else:
+                hi = mid
+        e_lo, e_hi = expected(lo), expected(hi)
+        frac = (target_edits - e_lo) / (e_hi - e_lo) if e_hi > e_lo else 0.0
+        return grid[lo] + frac * (grid[hi] - grid[lo]), target_edits
+
+    # --- Corruption ---------------------------------------------------------------
 
     def split_text(self, text):
         """
@@ -674,9 +859,9 @@ class CorruptionEngine(CharacterCorruptionEngine):
         actual_wer : float
             Fraction of words selected for corruption.
         actual_cer : float
-            Corruption operations divided by the length of the whole text.
+            Levenshtein distance between the input and output, divided by the length of the text.
         effective_cer : float
-            Corruption operations divided by the length of the selected words.
+            The same distance divided by the length of the selected words.
         """
         words = self.split_text(text)
         num_words = len(words)
@@ -691,46 +876,48 @@ class CorruptionEngine(CharacterCorruptionEngine):
             self.rng.sample(range(num_words), num_words_to_corrupt)
         )
 
-        # Calculate the fraction of characters that will be corrupted
-        selected_chars_count = sum(len(words[i]) for i in words_to_corrupt_indices)
+        # Find the error scale that gives the target CER over the whole text
         total_chars_count = len(text)
-        selected_fraction = selected_chars_count / total_chars_count
-
-        # Calculate the effective CER for the selected words and spaces
-        effective_cer = self.target_cer / selected_fraction
-        if effective_cer > 1:
+        char_counts = collections.Counter(
+            char for i in words_to_corrupt_indices for char in words[i]
+        )
+        target_edits = self.target_cer * total_chars_count
+        scale, expected_edits = self.plan_error_scale(char_counts, target_edits)
+        if expected_edits < target_edits:
             warnings.warn(
                 f"target_cer={self.target_cer} cannot be reached by corrupting "
-                f"{len(words_to_corrupt_indices)} of {num_words} words; the error "
-                "probability is capped at 1. Increase target_wer or lower target_cer.",
+                f"{len(words_to_corrupt_indices)} of {num_words} words; the expected "
+                f"CER at the maximum error rate is {expected_edits / total_chars_count:.3f}. "
+                "Increase target_wer or lower target_cer.",
                 RuntimeWarning,
                 stacklevel=2,
             )
 
-        # Engine using probabilities modified for the effective correct rate
-        modified_scrambler = self._modified_scrambler(1 - effective_cer)
+        scrambler = CharacterCorruptionEngine(
+            self.conditional_probs,
+            self.substitution_table,
+            self.insertion_table,
+            seed=self.rng,
+            error_scale=scale,
+        )
 
-        # Corrupt the selected words and track errors
+        # Corrupt the selected words and measure the edit distance
         corrupted_words = []
         total_char_errors = 0
-        chars_in_selected_words = 0  # Tracks the number of characters in selected words
+        chars_in_selected_words = 0
 
         for i, word in enumerate(words):
             if i in words_to_corrupt_indices:
-                corrupted_word, cer = modified_scrambler.corrupt_characters(word)
-                total_char_errors += cer * len(word)  # Scale the CER by the word length
-                chars_in_selected_words += len(
-                    word
-                )  # Count the characters in selected words
+                corrupted_word = scrambler._corrupt(word)
+                total_char_errors += levenshtein(word, corrupted_word)
+                chars_in_selected_words += len(word)
             else:
                 corrupted_word = word  # Leave the word uncorrupted
             corrupted_words.append(corrupted_word)
 
         # Calculate the actual WER and CER
         actual_wer = len(words_to_corrupt_indices) / num_words
-        actual_cer = (
-            total_char_errors / total_chars_count if total_chars_count > 0 else 0
-        )
+        actual_cer = total_char_errors / total_chars_count
         effective_cer_value = (
             total_char_errors / chars_in_selected_words
             if chars_in_selected_words > 0

@@ -7,7 +7,11 @@ import warnings
 
 import scrambledtext
 from scrambledtext import (
+    CharacterCorruptionEngine,
     CorruptionEngine,
+    character_error_rate,
+    levenshtein,
+    scale_error_probs,
     ProbabilityDistributions,
     load_example_distribs,
     modify_and_renormalize_probs,
@@ -84,6 +88,48 @@ class TestModifyAndRenormalize(unittest.TestCase):
         self.assertAlmostEqual(sum(out["a"].values()), 1.0)
 
 
+class TestLevenshtein(unittest.TestCase):
+    def test_distances(self):
+        cases = [
+            ("", "", 0),
+            ("abc", "", 3),
+            ("", "abc", 3),
+            ("kitten", "sitting", 3),
+            ("flaw", "lawn", 2),
+            ("same", "same", 0),
+        ]
+        for a, b, expected in cases:
+            self.assertEqual(levenshtein(a, b), expected, (a, b))
+            self.assertEqual(levenshtein(b, a), expected, (b, a))
+
+    def test_character_error_rate(self):
+        self.assertAlmostEqual(character_error_rate("abcd", "abxd"), 0.25)
+        self.assertEqual(character_error_rate("", "abc"), 0.0)
+
+
+class TestScaleErrorProbs(unittest.TestCase):
+    def test_keeps_relative_rates(self):
+        low = {"correct": 0.99, "substitute": 0.005, "delete": 0.005, "insert": 0.0}
+        high = {"correct": 0.92, "substitute": 0.06, "delete": 0.01, "insert": 0.01}
+        low2, high2 = scale_error_probs(low, 2), scale_error_probs(high, 2)
+        self.assertAlmostEqual(1 - low2["correct"], 0.02)
+        self.assertAlmostEqual(1 - high2["correct"], 0.16)
+        # Split between error types is unchanged
+        self.assertAlmostEqual(high2["substitute"] / high2["delete"], 6)
+
+    def test_normalises_and_caps(self):
+        row = {"correct": 0.5, "substitute": 0.5, "delete": 0.25, "insert": 0.25}
+        scaled = scale_error_probs(row, 1)
+        self.assertAlmostEqual(sum(scaled.values()), 1.0)
+        self.assertAlmostEqual(scaled["correct"], 1 / 3)
+        capped = scale_error_probs(row, 100)
+        self.assertAlmostEqual(capped["correct"], 1 - scrambledtext.MAX_ERROR_RATE)
+
+    def test_no_errors_stays_correct(self):
+        row = {"correct": 1.0, "substitute": 0.0, "delete": 0.0, "insert": 0.0}
+        self.assertEqual(scale_error_probs(row, 50)["correct"], 1.0)
+
+
 class TestCorruptionEngine(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -131,15 +177,43 @@ class TestCorruptionEngine(unittest.TestCase):
         _, wer, _, _ = self.engine(target_wer=0.5, seed=0).corrupt_text(self.text)
         self.assertAlmostEqual(wer, 0.5, places=2)
 
-    def test_cer_close_to_target(self):
-        engine = self.engine(target_wer=0.3, target_cer=0.05, seed=0)
-        cers = [engine.corrupt_text(self.text)[2] for _ in range(30)]
-        self.assertAlmostEqual(sum(cers) / len(cers), 0.05, delta=0.015)
+    def test_defaults(self):
+        engine = self.engine()
+        self.assertEqual((engine.target_wer, engine.target_cer), (0.2, 0.05))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            engine.corrupt_text(self.text)
 
-    def test_unreachable_cer_warns(self):
+    def test_cer_close_to_target(self):
+        for wer, cer in [(0.2, 0.02), (0.2, 0.1), (0.5, 0.05), (1.0, 0.2)]:
+            engine = self.engine(target_wer=wer, target_cer=cer, seed=0)
+            cers = [engine.corrupt_text(self.text)[2] for _ in range(30)]
+            self.assertAlmostEqual(sum(cers) / len(cers), cer, delta=cer * 0.2, msg=(wer, cer))
+
+    def test_reported_cer_is_levenshtein(self):
+        engine = self.engine(target_wer=0.5, target_cer=0.1, seed=3)
+        for _ in range(5):
+            out, _, cer, effective = engine.corrupt_text(self.text)
+            # Summing per-word distances can only overestimate the whole-text distance
+            self.assertGreaterEqual(cer + 1e-12, character_error_rate(self.text, out))
+            self.assertAlmostEqual(cer, character_error_rate(self.text, out), delta=0.01)
+            self.assertGreaterEqual(effective, cer)
+
+    def test_zero_cer_changes_nothing(self):
+        engine = self.engine(target_wer=1, target_cer=0, seed=0)
+        self.assertEqual(engine.corrupt_text(self.text)[0], self.text)
+
+    def test_character_engine_uses_learned_rates_by_default(self):
+        tables = (self.distribs["conditional"], self.distribs["substitutions"], self.distribs["insertions"])
+        engine = CharacterCorruptionEngine(*tables, seed=0)
+        self.assertIs(engine.action_probs("e"), self.distribs["conditional"]["e"])
+        out, cer = engine.corrupt_characters("hello world")
+        self.assertAlmostEqual(cer, character_error_rate("hello world", out))
+
+    def test_unreachable_cer_warns(self):  # 10% of words cannot hold a 50% CER
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            self.engine(target_wer=0.05, target_cer=0.5, seed=0).corrupt_text(self.text)
+            self.engine(target_wer=0.1, target_cer=0.5, seed=0).corrupt_text(self.text)
         self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in caught))
 
     def test_missing_default_raises(self):
