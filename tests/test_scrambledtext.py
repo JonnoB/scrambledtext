@@ -59,6 +59,11 @@ class TestProbabilityDistributions(unittest.TestCase):
         self.assertEqual(probs.conditional["@"]["correct"], 1.0)
         self.assertEqual(probs.conditional["b"]["delete"], 1.0)
 
+    def test_no_aligned_texts_raises(self):
+        for empty in (None, [], iter([])):
+            with self.assertRaises(ValueError):
+                ProbabilityDistributions(empty)
+
     def test_unequal_lengths_raise(self):
         with self.assertRaises(ValueError):
             ProbabilityDistributions([("abc", "ab")])
@@ -205,6 +210,11 @@ class TestCorruptionEngine(unittest.TestCase):
             warnings.simplefilter("always")
             self.engine(target_wer=0.1, target_cer=0.5, seed=0).corrupt_text(self.text)
         self.assertTrue(any(issubclass(w.category, RuntimeWarning) for w in caught))
+
+    def test_only_corrupt_text_is_exposed(self):
+        # corrupt_characters would ignore the targets, so the engine does not offer it
+        self.assertFalse(hasattr(self.engine(), "corrupt_characters"))
+        self.assertNotIn("Character", scrambledtext.__all__)
 
     def test_missing_default_raises(self):
         with self.assertRaises(ValueError):

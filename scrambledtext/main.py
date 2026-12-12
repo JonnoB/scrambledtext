@@ -40,7 +40,6 @@ from importlib import resources
 __all__ = [
     "load_example_distribs",
     "ProbabilityDistributions",
-    "Character",
     "CharacterCorruptionEngine",
     "CorruptionEngine",
     "levenshtein",
@@ -97,8 +96,8 @@ class ProbabilityDistributions:
 
     Methods
     -------
-    __init__(self, aligned_texts=None)
-        Initializes the class and processes aligned text pairs if provided.
+    __init__(self, aligned_texts, gap_char="@")
+        Processes the aligned text pairs and builds the probability tables.
     initialize_counters(self)
         Initializes the counters for deletions, insertions, substitutions, and character occurrences.
     update_counts(self, gt, noise)
@@ -117,23 +116,34 @@ class ProbabilityDistributions:
     load_from_json(cls, file_path)
         Loads character distribution, conditional probabilities, substitutions, and insertions
         from a JSON file and returns an instance of ProbabilityDistributions.
+    load_example(cls)
+        Returns an instance holding the bundled example distributions.
     calculate_joint_probabilities(self)
         Calculates the joint probabilities by multiplying conditional probabilities by the character distribution
         and summing these joint probabilities.
     """
 
-    def __init__(self, aligned_texts=None, gap_char="@"):
+    def __init__(self, aligned_texts, gap_char="@"):
         """
         Parameters
         ----------
-        aligned_texts : iterable of (str, str), optional
+        aligned_texts : iterable of (str, str)
             Character-aligned (ground truth, noisy) pairs. Each pair must have the
             same length, with ``gap_char`` marking positions where a character is
             missing (a deletion in the noisy text, or an insertion in the ground truth).
         gap_char : str, default "@"
             The character used to mark alignment gaps. Choose a character that does
             not occur in the real text.
+
+        To load saved tables instead, use ``load_from_json`` or ``load_example``.
         """
+        aligned_texts = list(aligned_texts) if aligned_texts is not None else []
+        if not aligned_texts:
+            raise ValueError(
+                "ProbabilityDistributions needs at least one aligned text pair. "
+                "To load saved tables, use ProbabilityDistributions.load_from_json "
+                "or ProbabilityDistributions.load_example."
+            )
         self.gap_char = gap_char
 
         # Initialize counters
@@ -144,22 +154,19 @@ class ProbabilityDistributions:
             self.character_counts,
         ) = self.initialize_counters()
 
-        if aligned_texts:
-            aligned_texts = list(aligned_texts)
-        if aligned_texts:
-            # Update counts for all aligned text pairs
-            for gt, noise in aligned_texts:
-                self.update_counts(gt, noise)
+        # Update counts for all aligned text pairs
+        for gt, noise in aligned_texts:
+            self.update_counts(gt, noise)
 
-            # After updating counts, calculate the character distribution and conditional probabilities
-            self.character_distribution = self.calculate_character_distribution()
-            self.conditional = self.calculate_conditional_probs()
-            self.substitutions, self.insertions = (
-                self.generate_substitution_insertion_tables()
-            )
+        # After updating counts, calculate the character distribution and conditional probabilities
+        self.character_distribution = self.calculate_character_distribution()
+        self.conditional = self.calculate_conditional_probs()
+        self.substitutions, self.insertions = (
+            self.generate_substitution_insertion_tables()
+        )
 
-            # Add default values to the probability tables
-            self.add_default_values()
+        # Add default values to the probability tables
+        self.add_default_values()
 
     def initialize_counters(self):
         deletion_counts = collections.defaultdict(int)
@@ -207,7 +214,6 @@ class ProbabilityDistributions:
             else:  # Correct character
                 self.character_counts[gt_char] += 1
                 last_gt_char = gt_char  # Update last valid character
-
 
     def calculate_character_distribution(self):
         """
@@ -461,6 +467,16 @@ def scale_error_probs(probs, scale, max_error_rate=MAX_ERROR_RATE):
     }
 
 
+def _check_tables(conditional_probs, substitution_table, insertion_table):
+    for name, table in [
+        ("conditional_probs", conditional_probs),
+        ("substitution_table", substitution_table),
+        ("insertion_table", insertion_table),
+    ]:
+        if "default" not in table:
+            raise ValueError(f"{name} must include a 'default' entry")
+
+
 class Character:
     def __init__(self, char):
         self.original = char
@@ -500,37 +516,27 @@ class CharacterCorruptionEngine:
         self.rng = seed if isinstance(seed, random.Random) else random.Random(seed)
         self.error_scale = error_scale
         self._scaled_probs_cache = {}
-
-        # Ensure default options exist
-        if "default" not in self.conditional_probs:
-            raise ValueError("conditional_probs must include a 'default' entry")
-        if "default" not in self.substitution_table:
-            raise ValueError("substitution_table must include a 'default' entry")
-        if "default" not in self.insertion_table:
-            raise ValueError("insertion_table must include a 'default' entry")
+        _check_tables(conditional_probs, substitution_table, insertion_table)
 
     def process_character(self, char):
-        error_count = 0
+        """Run one ``Character`` through the Markov process and return its output characters."""
         while True:
             if char.state == "Correct":
                 char.state = self.choose_action(char.original)
                 if char.state == "Correct":
-                    return self.finalize(char), error_count
+                    return self.finalize(char)
             elif char.state == "Substituted":
                 char.current = self.substitute(char.original)
-                error_count += 1  # Count as one substitution error
                 if self.choose_action(char.current) != "Inserted":
-                    return self.finalize(char), error_count
+                    return self.finalize(char)
                 char.state = "Inserted"
             elif char.state == "Deleted":
-                error_count += 1  # Count as one deletion error
-                return [], error_count
+                return []
             elif char.state == "Inserted":
                 inserted = self.insert_character(char.current)
                 char.insertions.append(inserted)
-                error_count += 1  # Count each insertion as one error
                 if self.choose_action(inserted) != "Inserted":
-                    return self.finalize(char), error_count
+                    return self.finalize(char)
             char.current = char.insertions[-1] if char.insertions else char.current
 
     def action_probs(self, char):
@@ -578,8 +584,7 @@ class CharacterCorruptionEngine:
     def _corrupt(self, text):
         corrupted_chars = []
         for char in text:
-            corrupted_char, _ = self.process_character(Character(char))
-            corrupted_chars.extend(corrupted_char)
+            corrupted_chars.extend(self.process_character(Character(char)))
         return "".join(corrupted_chars)
 
     def corrupt_characters(self, text):
@@ -593,7 +598,7 @@ class CharacterCorruptionEngine:
         return corrupted_text, character_error_rate(text, corrupted_text)
 
 
-class CorruptionEngine(CharacterCorruptionEngine):
+class CorruptionEngine:
     """
     Corrupts text based on a target WER and CER, and returns the corrupted text along with the actual WER, CER, and effective CER.
 
@@ -602,6 +607,10 @@ class CorruptionEngine(CharacterCorruptionEngine):
     that the expected number of edits in the chosen words gives ``target_cer`` over
     the whole text. Characters keep their learned error rates relative to each other.
     The returned CER values are measured with the Levenshtein distance.
+
+    The engine caches values computed from the tables the first time it uses them,
+    so do not change the tables after creating it; create a new engine instead.
+    ``target_wer`` and ``target_cer`` can be changed at any time.
 
     Parameters
     ----------
@@ -627,10 +636,11 @@ class CorruptionEngine(CharacterCorruptionEngine):
         target_cer=0.05,
         seed=None,
     ):
-        # Correctly initialize the parent class
-        super().__init__(
-            conditional_probs, substitution_table, insertion_table, seed=seed
-        )
+        _check_tables(conditional_probs, substitution_table, insertion_table)
+        self.conditional_probs = conditional_probs
+        self.substitution_table = substitution_table
+        self.insertion_table = insertion_table
+        self.rng = seed if isinstance(seed, random.Random) else random.Random(seed)
 
         self.target_wer = target_wer
         self.target_cer = target_cer
