@@ -51,6 +51,10 @@ so results will not exactly match those of the paper's code.
 - `format_version` in saved tables. Version 2 marks tables whose insertion probability
   counts runs rather than inserted characters.
 - `levenshtein`, `character_error_rate` and `word_error_rate`.
+- `load_example_ocr`: real Tesseract OCR of 358 text boxes from 19th-century periodicals,
+  with their NCSE v2 transcriptions (CC BY 4.0), for testing OCR correctors.
+- An example that trains and evaluates an OCR corrector with the Hugging Face libraries
+  (`examples/ocr_correction`).
 - `align_texts`, which aligns ground truth and OCR text for `ProbabilityDistributions`,
   replacing the unmaintained genalog library.
 - Tests, continuous integration and this documentation.

@@ -34,4 +34,4 @@ Paper = "https://doi.org/10.1007/s10032-025-00522-0"
 packages = ["scrambledtext"]
 
 [tool.setuptools.package-data]
-scrambledtext = ["corruption_distribs.json"]
+scrambledtext = ["corruption_distribs.json", "example_ocr.json.gz"]

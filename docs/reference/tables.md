@@ -15,6 +15,8 @@ and work with individual rows.
 
 ::: scrambledtext.load_example_distribs
 
+::: scrambledtext.load_example_ocr
+
 ::: scrambledtext.scale_error_probs
 
 ::: scrambledtext.frequency_weighted_defaults

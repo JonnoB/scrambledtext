@@ -21,6 +21,7 @@ Example:
 from __future__ import annotations
 
 import collections
+import gzip
 import os
 import re
 import random
@@ -44,6 +45,7 @@ _NO_ERRORS = {"correct": 1.0, "substitute": 0.0, "delete": 0.0, "insert": 0.0}
 
 __all__ = [
     "load_example_distribs",
+    "load_example_ocr",
     "ProbabilityDistributions",
     "CharacterCorruptionEngine",
     "CorruptionEngine",
@@ -58,6 +60,7 @@ __all__ = [
 ]
 
 EXAMPLE_DISTRIBS_FILE = "corruption_distribs.json"
+EXAMPLE_OCR_FILE = "example_ocr.json.gz"
 FORMAT_VERSION = 2
 
 DEFAULT_PROTECTED_CHARS = frozenset("\n\r\t")
@@ -143,6 +146,36 @@ def load_example_distribs() -> dict:
         .read_text(encoding="utf-8")
     )
     return json.loads(json_text)
+
+
+def load_example_ocr() -> list[dict]:
+    """
+    Load the bundled example of real OCR: Tesseract output with its human transcription.
+
+    The 358 text boxes come from pages of 19th-century periodicals in the Nineteenth-Century
+    Serials Edition (NCSE). The ground truth is the NCSE v2 transcription (CC BY 4.0; Bourne,
+    *Reading the unreadable*, Digital Scholarship in the Humanities 41(1), 2026,
+    https://doi.org/10.1093/llc/fqaf151), with its line breaks; the OCR is Tesseract 5.3.4 (`--psm 6 -l eng`) run over the same crops.
+    Every box is included, even a page of small-print adverts that Tesseract cannot read.
+    The boxes vary in length, up to about 4,600 characters.
+
+    Use it to test an OCR corrector on real OCR output, or to learn tables for Tesseract
+    with [align_texts][scrambledtext.align_texts].
+
+    Returns:
+        One dict per text box, with the keys `id`, `publication` (the NCSE title code),
+            `date`, `page`, `ground_truth`, `ocr`, and the `cer` and `wer` of the OCR
+            (measured with runs of whitespace collapsed).
+
+    Example:
+        ```python
+        boxes = load_example_ocr()
+        print(boxes[0]["ground_truth"][:80])
+        print(boxes[0]["ocr"][:80])
+        ```
+    """
+    with resources.files("scrambledtext").joinpath(EXAMPLE_OCR_FILE).open("rb") as f:
+        return json.loads(gzip.decompress(f.read()).decode("utf-8"))["rows"]
 
 
 class ProbabilityDistributions:

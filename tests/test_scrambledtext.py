@@ -145,6 +145,22 @@ class TestLevenshtein(unittest.TestCase):
         self.assertEqual(character_error_rate("", "abc"), 0.0)
 
 
+class TestExampleOcr(unittest.TestCase):
+    def test_loads_every_box(self):
+        boxes = scrambledtext.load_example_ocr()
+        self.assertEqual(len(boxes), 358)
+        for box in boxes:
+            self.assertTrue(box["ground_truth"])
+            self.assertGreaterEqual(box["cer"], 0)
+        # Both sides keep their line breaks
+        self.assertGreater(sum("\n" in b["ground_truth"] and "\n" in b["ocr"] for b in boxes), 300)
+
+    def test_aligns_for_learning_tables(self):
+        box = scrambledtext.load_example_ocr()[0]
+        aligned = align_texts(box["ground_truth"], box["ocr"], gap_char="\ue000")
+        ProbabilityDistributions([aligned], gap_char="\ue000")
+
+
 class TestAlignTexts(unittest.TestCase):
     def test_examples(self):
         self.assertEqual(align_texts("Hello world", "He1lo, world"), ("Hello@ world", "He1lo, world"))

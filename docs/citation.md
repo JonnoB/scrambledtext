@@ -19,6 +19,15 @@ them, please also cite:
 > Heritage (DATeCH '14), pp. 45–51. Association for Computing Machinery, New York (2014).
 > <https://doi.org/10.1145/2595188.2595200>
 
+## The example OCR
+
+The ground truth of [`load_example_ocr`][scrambledtext.load_example_ocr] is from the NCSE v2
+dataset, licensed CC BY 4.0. If you use it, please cite:
+
+> Bourne, J.: *Reading the unreadable: creating a dataset of 19th century English
+> newspapers using image-to-text language models.* Digital Scholarship in the Humanities,
+> 41(1), pp. 22–40 (2026). <https://doi.org/10.1093/llc/fqaf151>
+
 ## Reproducing the paper
 
 The code for the paper is in two repositories:

@@ -14,6 +14,7 @@ nav = [
     { "How corruption works" = "how-it-works.md" },
     { "WER and CER targeting" = "targeting.md" },
     { "Recipes" = "recipes.md" },
+    { "Training an OCR corrector" = "training-a-corrector.md" },
   ] },
   { "API reference" = [
     { "Corrupting text" = "reference/corruption.md" },

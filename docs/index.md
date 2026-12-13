@@ -4,7 +4,7 @@
 
 `scrambledtext` takes clean text and corrupts it to look like the output of optical character recognition (OCR). It learns character corruption probabilities (insertion, deltion or substition), from paris from pairs of ground truth text and real OCR output. It then applies those errors to any text, at a specified word error rate (WER) and character error rate (CER). 
 
-`scrambledtext` was built to make training data for language models that correct OCR errors, for the paper [*Scrambled text: training Language Models to correct OCR errors using synthetic data*](citation.md). It has one dependency is [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz).
+`scrambledtext` was built to make training data for language models that correct OCR errors, for the paper [*Scrambled text: training Language Models to correct OCR errors using synthetic data*](citation.md). It's one dependency is [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz).
 
 ```python
 from scrambledtext import CorruptionEngine, load_example_distribs
@@ -42,3 +42,5 @@ Each character passes through this Markov network. The transition probabilities 
 - [How corruption works](how-it-works.md): the Markov process behind the errors.
 - [WER and CER targeting](targeting.md): how the targets are met, and their limits.
 - [Recipes](recipes.md): making training data, reproducibility and more.
+- [Training an OCR corrector](training-a-corrector.md): fine-tune a language model on
+  `scrambledtext` data, end to end.

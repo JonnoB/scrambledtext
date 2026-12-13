@@ -35,7 +35,7 @@ import os
 
 from scrambledtext import ProbabilityDistributions, align_texts
 
-GAP = ""  # A private-use character, so it cannot occur in the text
+GAP = "\ue000"  # A private-use character, so it cannot occur in the text
 OVERPROOF_HEADER = "*$*OVERPROOF*$*"
 OVERPROOF_SEPARATOR = "||@@||"
 
