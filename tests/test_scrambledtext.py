@@ -11,6 +11,7 @@ from scrambledtext import (
     CorruptionEngine,
     character_error_rate,
     levenshtein,
+    align_texts,
     word_error_rate,
     scale_error_probs,
     ProbabilityDistributions,
@@ -56,14 +57,12 @@ class TestProbabilityDistributions(unittest.TestCase):
         self.assertEqual(probs.insertions["a"], {"x": 1.0})
         self.assertEqual(probs.insertions["x"], {"y": 1.0})
         self.assertEqual(probs.insertions["y"], {"z": 1.0})
-        self.assertEqual(
-            {k: probs.continuation[k] for k in "xyz"}, {"x": 1.0, "y": 1.0, "z": 0.0}
-        )
-        self.assertAlmostEqual(probs.continuation["default"], 2 / 3)
+        # The inserted characters are not ground truth characters, so add no rows
+        self.assertNotIn("x", probs.conditional)
 
     def test_gap_against_gap_does_not_break_run(self):
         probs = ProbabilityDistributions([("a@@@b", "ax@yb")])
-        self.assertEqual(probs.continuation["x"], 1.0)
+        self.assertEqual(probs.insertions["x"], {"y": 1.0})
         self.assertAlmostEqual(probs.conditional["a"]["insert"], 1.0)
 
     def test_frequency_weighted_defaults(self):
@@ -79,6 +78,10 @@ class TestProbabilityDistributions(unittest.TestCase):
         default = load_example_distribs()["conditional"]["default"]
         self.assertGreater(default["correct"], 0.9)
         self.assertAlmostEqual(sum(default.values()), 1.0)
+
+    def test_bundled_rows_sum_to_one(self):
+        for char, row in load_example_distribs()["conditional"].items():
+            self.assertAlmostEqual(sum(row.values()), 1.0, msg=char)
     def test_rows_sum_to_one(self):
         probs = ProbabilityDistributions([("aab", "a@b"), ("abc", "xbc")])
         for char, row in probs.conditional.items():
@@ -142,6 +145,38 @@ class TestLevenshtein(unittest.TestCase):
         self.assertEqual(character_error_rate("", "abc"), 0.0)
 
 
+class TestAlignTexts(unittest.TestCase):
+    def test_examples(self):
+        self.assertEqual(align_texts("Hello world", "He1lo, world"), ("Hello@ world", "He1lo, world"))
+        self.assertEqual(align_texts("abc", ""), ("abc", "@@@"))
+        self.assertEqual(align_texts("", "xy"), ("@@", "xy"))
+        self.assertEqual(align_texts("", ""), ("", ""))
+
+    def test_alignment_is_minimal_and_round_trips(self):
+        rng = random.Random(0)
+        for _ in range(300):
+            ref = "".join(rng.choice("abc ") for _ in range(rng.randint(0, 30)))
+            hyp = "".join(rng.choice("abcd ") for _ in range(rng.randint(0, 30)))
+            a, b = align_texts(ref, hyp, gap_char="_")
+            self.assertEqual(len(a), len(b))
+            self.assertEqual(a.replace("_", ""), ref)
+            self.assertEqual(b.replace("_", ""), hyp)
+            self.assertFalse(any(x == y == "_" for x, y in zip(a, b)))
+            self.assertEqual(sum(x != y for x, y in zip(a, b)), levenshtein(ref, hyp))
+
+    def test_feeds_probability_distributions(self):
+        probs = ProbabilityDistributions([align_texts("the cat", "tbe cat,")])
+        self.assertEqual(probs.substitutions["h"], {"b": 1.0})
+        self.assertAlmostEqual(probs.conditional["t"]["insert"], 1 / 2)  # one run, two t
+
+    def test_bad_gap_char_raises(self):
+        with self.assertRaises(ValueError):
+            align_texts("me@home", "me@h0me")
+        with self.assertRaises(ValueError):
+            align_texts("a", "b", gap_char="")
+        self.assertEqual(align_texts("me@home", "me@h0me", gap_char="_"), ("me@home", "me@h0me"))
+
+
 class TestScaleErrorProbs(unittest.TestCase):
     def test_keeps_relative_rates(self):
         low = {"correct": 0.99, "substitute": 0.005, "delete": 0.005, "insert": 0.0}
@@ -175,8 +210,8 @@ class TestCorruptionEngine(unittest.TestCase):
         return CorruptionEngine.from_distributions(self.distribs, **kwargs)
 
     def test_seed_is_reproducible(self):
-        a = self.engine(target_wer=0.5, target_cer=0.1, seed=42).corrupt_text(self.text)
-        b = self.engine(target_wer=0.5, target_cer=0.1, seed=42).corrupt_text(self.text)
+        a = self.engine(target_wer=0.5, target_cer=0.15, seed=42).corrupt_text(self.text)
+        b = self.engine(target_wer=0.5, target_cer=0.15, seed=42).corrupt_text(self.text)
         self.assertEqual(a, b)
 
     def test_accepts_random_instance(self):
@@ -224,7 +259,9 @@ class TestCorruptionEngine(unittest.TestCase):
             out, wer, _, _ = engine.corrupt_text(self.text)
             exact = word_error_rate(self.text, out)
             self.assertGreaterEqual(wer + 1e-12, exact)
-            self.assertAlmostEqual(wer, exact, delta=0.01)
+            # The reported WER counts chosen words; a rare merge or split makes it a little
+            # higher than the exact WER (under 0.02 in 2000 trials)
+            self.assertAlmostEqual(wer, exact, delta=0.02)
 
     def test_corrupt_changing_always_changes_the_word(self):
         engine = CharacterCorruptionEngine(
@@ -290,7 +327,7 @@ class TestCorruptionEngine(unittest.TestCase):
             self.assertAlmostEqual(sum(cers) / len(cers), cer, delta=cer * 0.2, msg=(wer, cer))
 
     def test_reported_cer_is_levenshtein(self):
-        engine = self.engine(target_wer=0.5, target_cer=0.1, seed=3)
+        engine = self.engine(target_wer=0.5, target_cer=0.15, seed=3)
         for _ in range(5):
             out, _, cer, effective = engine.corrupt_text(self.text)
             # Summing per-word distances can only overestimate the whole-text distance
@@ -331,11 +368,27 @@ class TestCorruptionEngine(unittest.TestCase):
         ins = {"a": {"x": 1}, "x": {"y": 1}, "default": {"q": 1}}
         engine = CharacterCorruptionEngine(cond, subs, ins, seed=0)
         self.assertEqual(engine._corrupt("a"), "axy")
-        # With a continuation table, the chain stops where it says
-        engine = CharacterCorruptionEngine(
-            cond, subs, ins, seed=0, continuation_table={"x": 0.0, "default": 0.0}
-        )
-        self.assertEqual(engine._corrupt("a"), "ax")
+
+    def test_insertion_run_continues_with_inserted_chars_insert_prob(self):
+        # The run carries on after an inserted x with probability P(I|x)
+        cond = {
+            "a": {"correct": 0, "substitute": 0, "delete": 0, "insert": 1},
+            "x": {"correct": 0.75, "substitute": 0, "delete": 0, "insert": 0.25},
+            "default": {"correct": 1, "substitute": 0, "delete": 0, "insert": 0},
+        }
+        engine = CharacterCorruptionEngine(cond, {"default": {"z": 1}}, {"default": {"x": 1}}, seed=0)
+        lengths = [len(engine._corrupt("a")) - 1 for _ in range(20000)]
+        # Geometric run length with continuation 0.25: mean 1 / (1 - 0.25)
+        self.assertAlmostEqual(sum(lengths) / len(lengths), 4 / 3, delta=0.03)
+
+    def test_insertion_run_always_ends(self):
+        # P(I|x) = 1 for an inserted x is capped, so the run cannot go on forever
+        cond = {
+            "x": {"correct": 0, "substitute": 0, "delete": 0, "insert": 1},
+            "default": {"correct": 1, "substitute": 0, "delete": 0, "insert": 0},
+        }
+        engine = CharacterCorruptionEngine(cond, {"default": {"z": 1}}, {"default": {"x": 1}}, seed=0)
+        self.assertTrue(engine._corrupt("x").startswith("xx"))
 
     def test_protected_chars_unchanged(self):
         text = "line one\nline two\tand three\n" * 30
@@ -371,7 +424,6 @@ class TestCorruptionEngine(unittest.TestCase):
         for row in probs.conditional.values():
             self.assertAlmostEqual(sum(row.values()), 1.0)
         engine = CorruptionEngine.from_distributions(probs, target_wer=0.5, target_cer=0.15, seed=0)
-        self.assertIsNotNone(engine.continuation_table)
         cers = [engine.corrupt_text(self.text)[2] for _ in range(30)]
         self.assertAlmostEqual(sum(cers) / len(cers), 0.15, delta=0.02)
 

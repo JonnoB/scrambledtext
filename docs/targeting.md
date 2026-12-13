@@ -73,8 +73,8 @@ A target of 0 for either WER or CER leaves the text unchanged.
 
 ## Measuring WER and CER yourself
 
-The edit-distance functions are part of the library, so you can score any text without
-another dependency:
+The edit-distance functions are part of the library, so you can score any text with
+them:
 
 ```python
 from scrambledtext import character_error_rate, levenshtein, word_error_rate

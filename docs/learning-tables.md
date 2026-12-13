@@ -31,19 +31,37 @@ Reading each column of a pair gives one of four cases:
 | `a` | `@` | `a` deleted |
 | `@` | `x` | `x` inserted |
 
-Aligning text by hand is impractical for real data. The
-[genalog](https://github.com/microsoft/genalog) library aligns ground truth and OCR text
-for you.
-
-If `@` appears in your real text, choose another gap character:
+Aligning text by hand is impractical for real data.
+[`align_texts`][scrambledtext.align_texts] does it for you, with a minimum edit distance
+alignment. It is fast enough for whole pages as well as single lines:
 
 ```python
-from scrambledtext import ProbabilityDistributions
+from scrambledtext import ProbabilityDistributions, align_texts
 
-probs = ProbabilityDistributions(
-    [("email me@home", "emai1 me@h0me"), ("ok_", "o__")], gap_char="_"
-)
+pairs = [
+    ("The quick brown fox", "Tbe qnick brown fox,"),
+    ("jumps over the lazy dog", "jumps ovcr the lazydog"),
+]
+aligned = [align_texts(gt, ocr) for gt, ocr in pairs]
+print(aligned[0])  # ('The quick brown fox@', 'Tbe qnick brown fox,')
+probs = ProbabilityDistributions(aligned)
 ```
+
+The gap character must not occur in the real text, and `align_texts` raises an error if
+it does. If `@` appears in your text, choose another gap character and pass the same one
+to both:
+
+```python
+from scrambledtext import ProbabilityDistributions, align_texts
+
+aligned = align_texts("email me@home", "emai1 me@h0me", gap_char="_")
+probs = ProbabilityDistributions([aligned], gap_char="_")
+```
+
+When two alignments are equally good, `align_texts` picks one by a fixed rule. For
+example, `rn` read as `m` is recorded either as `r` substituted and `n` deleted or the
+other way round, the same way every time. Over a large corpus this has little effect on
+the tables.
 
 ## Learn and save the tables
 
@@ -77,7 +95,6 @@ collections.
 | `conditional` | For each character, the probabilities that it is read correctly (`correct`), substituted (`substitute`), deleted (`delete`), or kept with a run of insertions after it (`insert`). Each row sums to 1. |
 | `substitutions` | For each character, the characters it is misread as, with their probabilities. |
 | `insertions` | For each character of the OCR output, the characters inserted after it. |
-| `continuation` | For each inserted character, the probability that another insertion follows it. |
 | `character_distribution` | How often each ground truth character occurs. |
 
 Each table also has a `default` entry, used for characters that never appeared in the
@@ -93,20 +110,36 @@ print(probs.calculate_joint_probabilities())  # overall rates, weighted by frequ
 ## How insertions are counted
 
 A run of inserted characters counts **once**, as an insertion by the correctly read
-character before it. The characters in the run go into the `insertions` table, each
-against the character before it, and the `continuation` table records how often a run
-carries on after each inserted character. So in `("a@@@b", "axyzb")`, `a` has one
-insertion run, `x` is inserted after `a`, `y` after `x` and `z` after `y`, and the run
-continues after `x` and `y` but stops after `z`.
+character before it, so `P(I|x)` is the probability that a run starts after `x`. The
+characters in the run go into the `insertions` table, each against the character before
+it. So in `("a@@@b", "axyzb")`, `a` has one insertion run, `x` is inserted after `a`, `y`
+after `x` and `z` after `y`.
 
 An insertion after a substituted or deleted character, or at the start of a line, adds to
-the `insertions` and `continuation` tables but not to any character's insertion
-probability, because the corruption process handles those cases differently.
+the `insertions` table but not to any character's insertion probability, because the
+corruption process handles those cases differently: after a substitution, the
+replacement character's own `P(I|x)` decides whether a run follows (see
+[the corruption network](how-it-works.md)).
 
 ## File format
 
 [`save_to_json`][scrambledtext.ProbabilityDistributions.save_to_json] writes format
-version 2, which includes the `continuation` table. Files from earlier versions, such as
-the bundled tables, still load. They have no continuation table, so the engine decides
-whether an insertion run carries on using each inserted character's own insertion
-probability.
+version 2, in which `P(I|x)` counts insertion runs. Files from earlier versions still load. Their `P(I|x)` counts inserted characters, so it
+can be above 1; the engine normalises each row before use.
+
+## Rebuilding the bundled tables
+
+[`scripts/build_tables.py`](https://github.com/JonnoB/scrambledtext/blob/main/scripts/build_tables.py)
+builds the bundled tables from OverProof evaluation datasets 2 and 3, which you download
+separately. It shows how to prepare real data: the OverProof files are line aligned and
+are aligned line by line, while whole articles are aligned at once for BLN600.
+
+```bash
+python scripts/build_tables.py --out my_tables.json
+python scripts/build_tables.py --bln600 --out my_tables.json  # also learn from BLN600
+```
+
+[BLN600](https://aclanthology.org/2024.lrec-main.219) is licensed CC BY-NC-ND 4.0, so tables
+learnt from it are for your own, non-commercial use, and are not bundled. OverProof
+dataset 1, whose ground truth was corrected by Trove volunteers and still contains OCR
+errors, is not used.

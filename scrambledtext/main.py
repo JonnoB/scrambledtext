@@ -31,6 +31,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 from importlib import resources
 
+from rapidfuzz.distance import Levenshtein as _Levenshtein
+
 ProbRow = dict[str, float]
 """A row of the conditional table: `correct`, `substitute`, `delete` and `insert` probabilities."""
 ConditionalTable = dict[str, ProbRow]
@@ -46,6 +48,7 @@ __all__ = [
     "CharacterCorruptionEngine",
     "CorruptionEngine",
     "levenshtein",
+    "align_texts",
     "character_error_rate",
     "word_error_rate",
     "scale_error_probs",
@@ -125,8 +128,9 @@ def load_example_distribs() -> dict:
     """
     Load the bundled corruption tables.
 
-    The tables were learnt from English archival newspapers, the BLN600 and Overproof
-    collections, with an earlier version of the library, so they have no continuation table.
+    The tables were learnt from English archival newspapers: OverProof evaluation datasets
+    2 and 3 (the Sydney Morning Herald, 1843 to 1954, and US newspapers from Chronicling
+    America, 1871 to 1922), with `scripts/build_tables.py`.
 
     Returns:
         A dict with the keys `character_distribution`, `conditional`, `substitutions` and
@@ -170,8 +174,6 @@ class ProbabilityDistributions:
         substitutions: For each character, the distribution of characters it is misread as.
         insertions: For each character of the noisy text, the distribution of characters
             inserted after it.
-        continuation: For each inserted character, the probability that another insertion
-            follows it. `None` for tables saved before format version 2.
         gap_char: The alignment gap character.
 
     To load saved tables instead, use
@@ -226,9 +228,8 @@ class ProbabilityDistributions:
         self.insertion_run_counts = collections.defaultdict(int)
         # Inserted characters, keyed by the previous character in the noisy text
         self.insertion_counts = nested()
-        # How often each inserted character occurs, and how often another insertion follows it
+        # How often each character is inserted, for the default insertion distribution
         self.inserted_counts = collections.defaultdict(int)
-        self.continued_counts = collections.defaultdict(int)
 
     def update_counts(self, gt: str, noise: str) -> None:
         """
@@ -240,9 +241,8 @@ class ProbabilityDistributions:
         substitute, delete and insert probabilities sum to 1, matching the corruption process.
 
         Inserted characters are recorded against the previous character in the noisy text,
-        which is how the engine looks them up, and each inserted character records whether the
-        run continues after it. Runs that follow a substitution, a deletion or the start of the
-        line add to the insertion and continuation tables, but not to any character's insertion
+        which is how the engine looks them up. Runs that follow a substitution, a deletion or
+        the start of the line add to the insertion table, but not to any character's insertion
         probability.
 
         Args:
@@ -268,7 +268,7 @@ class ProbabilityDistributions:
         last_output = None  # Last character written to the noisy text
         in_run = False
 
-        for pos, (gt_char, noise_char) in enumerate(pairs):
+        for gt_char, noise_char in pairs:
             if gt_char == gap:  # Insertion
                 if not in_run and last_outcome == "correct":
                     self.insertion_run_counts[last_gt_char] += 1
@@ -276,8 +276,6 @@ class ProbabilityDistributions:
                 if last_output is not None:
                     self.insertion_counts[last_output][noise_char] += 1
                 self.inserted_counts[noise_char] += 1
-                if pos + 1 < len(pairs) and pairs[pos + 1][0] == gap:
-                    self.continued_counts[noise_char] += 1
                 last_output = noise_char
                 continue
 
@@ -357,9 +355,6 @@ class ProbabilityDistributions:
         """
         Build the substitution and insertion tables from the counts.
 
-        Also sets `continuation`: for each inserted character, the probability that another
-        insertion follows it, with a pooled `default`.
-
         Returns:
             The substitution and insertion tables.
         """
@@ -379,15 +374,6 @@ class ProbabilityDistributions:
                 ins_char: count / total_ins
                 for ins_char, count in sorted(self.insertion_counts[char].items())
             }
-
-        total_inserted = sum(self.inserted_counts.values())
-        self.continuation = {
-            char: self.continued_counts.get(char, 0) / count
-            for char, count in sorted(self.inserted_counts.items())
-        }
-        self.continuation["default"] = (
-            sum(self.continued_counts.values()) / total_inserted if total_inserted else 0.0
-        )
 
         return substitutions, insertions
 
@@ -444,7 +430,6 @@ class ProbabilityDistributions:
             "conditional": self.conditional,
             "substitutions": self.substitutions,
             "insertions": self.insertions,
-            "continuation": getattr(self, "continuation", None),
             "gap_char": getattr(self, "gap_char", "@"),
             "format_version": FORMAT_VERSION,
         }
@@ -456,8 +441,7 @@ class ProbabilityDistributions:
         """
         Load tables saved by [save_to_json][scrambledtext.ProbabilityDistributions.save_to_json].
 
-        Files from earlier versions also load. They have no continuation table, so
-        `continuation` is `None` and the engine uses the previous behaviour for insertion runs.
+        Files from earlier versions also load, including the bundled tables.
 
         Args:
             file_path: The JSON file to read.
@@ -488,9 +472,6 @@ class ProbabilityDistributions:
         instance.conditional = data["conditional"]
         instance.substitutions = data["substitutions"]
         instance.insertions = data["insertions"]
-        # Files saved before version 2 have no continuation table; the engine then
-        # uses each inserted character's insertion probability instead.
-        instance.continuation = data.get("continuation")
 
         # Add default values if they are not present in the loaded data
         if "default" not in instance.conditional:
@@ -504,6 +485,12 @@ MAX_ERROR_RATE = 0.99
 below 1 guarantees that insertion chains end."""
 
 _ACTIONS = ("Correct", "Substituted", "Deleted", "Inserted")
+
+
+def _insert_share(probs):
+    """The insertion probability as a share of the row, capped at MAX_ERROR_RATE."""
+    total = probs["correct"] + probs["substitute"] + probs["delete"] + probs["insert"]
+    return min(probs["insert"] / total, MAX_ERROR_RATE) if total > 0 else 0.0
 
 
 def levenshtein(a: Sequence, b: Sequence) -> int:
@@ -526,23 +513,57 @@ def levenshtein(a: Sequence, b: Sequence) -> int:
         levenshtein("the cat sat".split(), "the bat".split())  # 2
         ```
     """
-    if a == b:
-        return 0
-    if len(a) < len(b):
-        a, b = b, a
-    previous = list(range(len(b) + 1))
-    for i, char_a in enumerate(a, 1):
-        current = [i]
-        for j, char_b in enumerate(b, 1):
-            current.append(
-                min(
-                    previous[j] + 1,  # deletion
-                    current[j - 1] + 1,  # insertion
-                    previous[j - 1] + (char_a != char_b),  # substitution
-                )
-            )
-        previous = current
-    return previous[-1]
+    return _Levenshtein.distance(a, b)
+
+
+def align_texts(reference: str, hypothesis: str, gap_char: str = "@") -> tuple[str, str]:
+    """
+    Align two texts character by character, for
+    [ProbabilityDistributions][scrambledtext.ProbabilityDistributions].
+
+    The texts are aligned with a minimum edit distance (Levenshtein) alignment, using
+    [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz). Both returned strings have the same
+    length: `gap_char` fills the hypothesis where a character was deleted, and the reference
+    where one was inserted. Whole pages can be aligned as well as single lines.
+
+    When several alignments have the same edit distance, one is chosen by a fixed rule: for
+    example, `rn` read as `m` may come out as `r` substituted and `n` deleted, rather than
+    the other way round.
+
+    Args:
+        reference: The ground truth text.
+        hypothesis: The OCR output for the same text.
+        gap_char: A single character, absent from both texts, that marks the gaps.
+
+    Returns:
+        The aligned reference and hypothesis.
+
+    Raises:
+        ValueError: If `gap_char` is not a single character, or occurs in either text.
+
+    Example:
+        ```python
+        align_texts("Hello world", "He1lo, world")  # ('Hello@ world', 'He1lo, world')
+        ```
+    """
+    if len(gap_char) != 1:
+        raise ValueError(f"gap_char must be a single character, got {gap_char!r}")
+    if gap_char in reference or gap_char in hypothesis:
+        raise ValueError(
+            f"gap_char {gap_char!r} occurs in the text; choose a character that does not, "
+            "and pass the same gap_char to ProbabilityDistributions"
+        )
+    ref_parts, hyp_parts = [], []
+    for op in _Levenshtein.opcodes(reference, hypothesis):
+        ref = reference[op.src_start : op.src_end]
+        hyp = hypothesis[op.dest_start : op.dest_end]
+        if op.tag == "delete":
+            hyp = gap_char * len(ref)
+        elif op.tag == "insert":
+            ref = gap_char * len(hyp)
+        ref_parts.append(ref)
+        hyp_parts.append(hyp)
+    return "".join(ref_parts), "".join(hyp_parts)
 
 
 def character_error_rate(reference: str, hypothesis: str) -> float:
@@ -649,9 +670,6 @@ class CharacterCorruptionEngine:
         error_scale: If given, every character's error probability is multiplied by this
             factor (see [scale_error_probs][scrambledtext.scale_error_probs]). If omitted, the
             learned probabilities are used as they are.
-        continuation_table: For each inserted character, the probability that another
-            insertion follows. If omitted, as for tables saved before format version 2, the
-            inserted character's own insertion probability is used.
         protected_chars: Characters that are passed through unchanged, with nothing inserted
             after them.
 
@@ -666,7 +684,6 @@ class CharacterCorruptionEngine:
         insertion_table: DistributionTable,
         seed: int | random.Random | None = None,
         error_scale: float | None = None,
-        continuation_table: dict[str, float] | None = None,
         protected_chars: Iterable[str] = DEFAULT_PROTECTED_CHARS,
     ) -> None:
         self.conditional_probs = conditional_probs
@@ -674,7 +691,6 @@ class CharacterCorruptionEngine:
         self.insertion_table = insertion_table
         self.rng = seed if isinstance(seed, random.Random) else random.Random(seed)
         self.error_scale = error_scale
-        self.continuation_table = continuation_table
         self.protected_chars = frozenset(protected_chars)
         self._scaled_probs_cache = {}
         _check_tables(conditional_probs, substitution_table, insertion_table)
@@ -711,16 +727,17 @@ class CharacterCorruptionEngine:
                     return self.finalize(char)
 
     def continuation_prob(self, inserted_char: str) -> float:
-        """Return the probability that another insertion follows `inserted_char`."""
-        if self.continuation_table is None:
-            return self.action_probs(inserted_char)["insert"]
-        p = self.continuation_table.get(inserted_char, self.continuation_table["default"])
-        return min(p, MAX_ERROR_RATE)
+        """
+        Return the probability that another insertion follows `inserted_char`.
+
+        This is the inserted character's own insertion probability, P(I|x'), as a share of
+        its row, capped at [MAX_ERROR_RATE][scrambledtext.MAX_ERROR_RATE] so that every
+        insertion run ends.
+        """
+        return _insert_share(self.action_probs(inserted_char))
 
     def continues_insertion(self, inserted_char: str) -> bool:
         """Decide at random whether another insertion follows `inserted_char`."""
-        if self.continuation_table is None:
-            return self.choose_action(inserted_char) == "Inserted"
         return self.rng.random() < self.continuation_prob(inserted_char)
 
     def action_probs(self, char: str) -> ProbRow:
@@ -863,8 +880,6 @@ class CorruptionEngine:
         target_wer: Target WER: the fraction of words to change.
         target_cer: Target CER over the whole text.
         seed: Seed or random number generator, for reproducible corruption.
-        continuation_table: The `continuation` table, if the tables have one (see
-            [CharacterCorruptionEngine][scrambledtext.CharacterCorruptionEngine]).
         protected_chars: Characters that are never corrupted, by default line breaks and tabs.
 
     Raises:
@@ -890,13 +905,9 @@ class CorruptionEngine:
         target_wer: float = 0.2,
         target_cer: float = 0.05,
         seed: int | random.Random | None = None,
-        continuation_table: dict[str, float] | None = None,
         protected_chars: Iterable[str] = DEFAULT_PROTECTED_CHARS,
     ) -> None:
         _check_tables(conditional_probs, substitution_table, insertion_table)
-        if continuation_table is not None and "default" not in continuation_table:
-            raise ValueError("continuation_table must include a 'default' entry")
-        self.continuation_table = continuation_table
         self.protected_chars = frozenset(protected_chars)
         self.conditional_probs = conditional_probs
         self.substitution_table = substitution_table
@@ -922,8 +933,7 @@ class CorruptionEngine:
                 instance, or a dict such as the one returned by
                 [load_example_distribs][scrambledtext.load_example_distribs].
             **kwargs: Passed to the constructor: `target_wer`, `target_cer`, `seed`,
-                `protected_chars`. The continuation table is taken from `distributions` unless
-                `continuation_table` is given.
+                `protected_chars`.
 
         Returns:
             The engine.
@@ -934,15 +944,12 @@ class CorruptionEngine:
                 distributions["substitutions"],
                 distributions["insertions"],
             )
-            continuation = distributions.get("continuation")
         else:
             tables = (
                 distributions.conditional,
                 distributions.substitutions,
                 distributions.insertions,
             )
-            continuation = getattr(distributions, "continuation", None)
-        kwargs.setdefault("continuation_table", continuation)
         return cls(*tables, **kwargs)
 
     # --- Planning the error scale -------------------------------------------------
@@ -974,10 +981,7 @@ class CorruptionEngine:
         return probs
 
     def _continuation_prob(self, char, idx):
-        if self.continuation_table is None:
-            return self._grid_probs(char, idx)["insert"]
-        p = self.continuation_table.get(char, self.continuation_table["default"])
-        return min(p, MAX_ERROR_RATE)
+        return _insert_share(self._grid_probs(char, idx))
 
     def _chain_length(self, char, idx):
         """Expected number of characters inserted once an insertion chain starts after ``char``."""
@@ -1225,7 +1229,6 @@ class CorruptionEngine:
             self.insertion_table,
             seed=self.rng,
             error_scale=scale,
-            continuation_table=self.continuation_table,
             protected_chars=self.protected_chars,
         )
 

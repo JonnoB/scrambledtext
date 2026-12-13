@@ -9,7 +9,15 @@ If `scrambledtext` is useful in your work, please cite the article published in 
 > International Journal on Document Analysis and Recognition.
 > <https://doi.org/10.1007/s10032-025-00522-0>
 
-A preprint is on [arXiv](https://arxiv.org/abs/2409.19735).
+## The bundled tables
+
+The bundled tables are learnt from evaluation datasets 2 and 3 of OverProof. If you use
+them, please also cite:
+
+> Evershed, J., Fitch, K.: *Correcting noisy OCR: context beats confusion.* In:
+> Proceedings of the First International Conference on Digital Access to Textual Cultural
+> Heritage (DATeCH '14), pp. 45–51. Association for Computing Machinery, New York (2014).
+> <https://doi.org/10.1145/2595188.2595200>
 
 ## Reproducing the paper
 

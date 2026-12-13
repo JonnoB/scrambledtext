@@ -1,16 +1,10 @@
 # scrambledtext
 
-**Synthetic OCR errors from a Markov model learned from real OCR output.**
+**Fine-tune post-ocr correction models from synthetic OCR errors generated using a Markov model.**
 
-`scrambledtext` corrupts clean text so that it looks like the output of optical character
-recognition (OCR). It learns how each character tends to go wrong (substituted, deleted, or
-followed by stray characters) from pairs of ground truth text and real OCR output. Then it
-applies those errors to any text, at the word error rate (WER) and character error rate
-(CER) you ask for.
+`scrambledtext` takes clean text and corrupts it to look like the output of optical character recognition (OCR). It learns character corruption probabilities (insertion, deltion or substition), from paris from pairs of ground truth text and real OCR output. It then applies those errors to any text, at a specified word error rate (WER) and character error rate (CER). 
 
-It was built to make training data for language models that correct OCR errors, for the
-paper [*Scrambled text: training Language Models to correct OCR errors using synthetic
-data*](citation.md). It depends only on the Python standard library.
+`scrambledtext` was built to make training data for language models that correct OCR errors, for the paper [*Scrambled text: training Language Models to correct OCR errors using synthetic data*](citation.md). It has one dependency is [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz).
 
 ```python
 from scrambledtext import CorruptionEngine, load_example_distribs
@@ -28,17 +22,19 @@ print(corrupted_text)
 
 ## What it does
 
-- **Learns error tables** from character-aligned text: for each character, how likely it is
-  to be read correctly, substituted, deleted, or followed by inserted characters, and what
-  it is replaced with.
-- **Corrupts text to a target WER and CER**, keeping the learned differences between
-  characters: a character that the OCR often misreads stays more error prone than one it
-  rarely does.
+- **Aligns** ground truth and OCR text character by character.
+- **Learns error tables** from the aligned text: for each character, how likely it is to be read correctly, substituted, deleted, or followed by inserted characters, and what  it is replaced with.
+- **Corrupts text to a target WER and CER**, keeping the learned differences between characters.
 - **Reports the WER and CER it produced**, measured with the edit distance.
-- **Ships with tables** learnt from English archival newspapers, so you can start
-  straight away.
+- **include pre-made corruption tables** learnt from English archival newspapers, for immediate use.
 
-## Where next
+## The corruption network
+
+Each character passes through this Markov network. The transition probabilities are learned, per character, from aligned OCR and ground truth text; [How corruption works](how-it-works.md) explains each edge.
+
+![The corruption network: a character x moves to Correct, Substitute, Delete or Insert; Substitute and Insert can lead to further insertions before Finish](images/corruption_network.png)
+
+## Next steps
 
 - [Getting started](getting-started.md): install it and corrupt your first text.
 - [Learning tables from aligned text](learning-tables.md): build tables from your own OCR

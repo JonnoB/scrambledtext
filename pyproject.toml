@@ -10,7 +10,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Jonathan Bourne" }]
 requires-python = ">=3.10"
-dependencies = []
+dependencies = ["rapidfuzz>=3.0"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: MIT License",

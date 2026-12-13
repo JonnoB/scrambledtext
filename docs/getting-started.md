@@ -2,7 +2,8 @@
 
 ## Install
 
-`scrambledtext` needs Python 3.10 or later, and nothing outside the standard library. It
+`scrambledtext` needs Python 3.10 or later. Its one dependency is
+[rapidfuzz](https://github.com/rapidfuzz/RapidFuzz), for fast edit distances. It
 is not on PyPI yet; install it from GitHub:
 
 ```bash

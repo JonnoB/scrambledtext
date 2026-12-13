@@ -90,8 +90,8 @@ for char, rate in sorted(error_rate.items(), key=lambda item: -item[1])[:10]:
     print(repr(char), f"{rate:.1%}")
 ```
 
-`scale_error_probs` with a scale of 1 normalises a row, so it works for tables whose rows
-do not sum exactly to 1, such as the bundled tables.
+`scale_error_probs` with a scale of 1 normalises a row, so it also works for tables whose
+rows do not sum exactly to 1, such as tables saved by version 0.1.
 
 ## Protect more characters
 

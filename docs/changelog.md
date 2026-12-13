@@ -17,6 +17,7 @@ so results will not exactly match those of the paper's code.
 - `CorruptionEngine` no longer subclasses `CharacterCorruptionEngine`.
 - `modify_and_renormalize_probs` was removed; see `scale_error_probs`.
 - Python 3.10 or later is required.
+- [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz) is now a dependency.
 
 ### Fixed
 
@@ -25,7 +26,9 @@ so results will not exactly match those of the paper's code.
 - Deleted characters were missing from the denominator of the conditional probabilities.
 - Insertion runs were counted once per inserted character, giving probabilities above 1,
   and an insertion after a substitution was counted twice.
-- Insertion runs of two or more characters dropped the original character.
+- Insertion runs of two or more characters dropped the original character. Runs still
+  follow the paper's network: after each inserted character `x'`, the run carries on with
+  probability `P(I|x')`, now capped at `MAX_ERROR_RATE` so that every run ends.
 - `corrupt_text` crashed on empty text and on `target_wer=0`, and dropped leading
   whitespace.
 
@@ -36,15 +39,20 @@ so results will not exactly match those of the paper's code.
   correct rate.
 - Every word chosen for corruption now changes.
 - The returned WER and CER are measured with the edit distance.
-- Tables for unseen characters are weighted by character frequency. The bundled file's
-  `default` rows were rewritten to match; its other rows are unchanged.
+- Tables for unseen characters are weighted by character frequency.
+- The bundled tables were rebuilt with the corrected estimator, from OverProof evaluation
+  datasets 2 and 3 only. BLN600 is no longer included because of its CC BY-NC-ND licence;
+  `scripts/build_tables.py` can add it to tables for your own use.
 
 ### Added
 
 - `seed`, `protected_chars`, `CorruptionEngine.from_distributions`,
   `ProbabilityDistributions.load_example` and `gap_char`.
-- The `continuation` table, learned from insertion runs, in save format version 2.
+- `format_version` in saved tables. Version 2 marks tables whose insertion probability
+  counts runs rather than inserted characters.
 - `levenshtein`, `character_error_rate` and `word_error_rate`.
+- `align_texts`, which aligns ground truth and OCR text for `ProbabilityDistributions`,
+  replacing the unmaintained genalog library.
 - Tests, continuous integration and this documentation.
 
 ## 0.1

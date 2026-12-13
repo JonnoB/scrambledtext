@@ -2,9 +2,13 @@
 
 **Synthetic OCR errors from a Markov model learned from real OCR output.**
 
-`scrambledtext` corrupts clean text so that it looks like the output of optical character recognition (OCR). It learns how each character tends to go wrong (substituted, deleted, or followed by stray characters) from pairs of ground truth text and real OCR output, then applies those errors to any text at the word error rate (WER) and character error rate (CER) you ask for. It depends only on the Python standard library (Python 3.10+).
+`scrambledtext` corrupts clean text so that it looks like the output of optical character recognition (OCR). It learns how each character tends to go wrong (substituted, deleted, or followed by stray characters) from pairs of ground truth text and real OCR output, then applies those errors to any text at the word error rate (WER) and character error rate (CER) you ask for. It needs Python 3.10+ and one dependency, [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz).
 
 It was developed for the paper "[Scrambled text: training Language Models to correct OCR errors using synthetic data](https://doi.org/10.1007/s10032-025-00522-0)".
+
+Each character passes through the Markov network below, whose transition probabilities are learned per character from aligned OCR and ground truth text (see [how corruption works](docs/how-it-works.md)):
+
+![The corruption network](docs/images/corruption_network.png)
 
 **Documentation: <https://scrambledtext.the3tc.ai/>** (source in [`docs/`](docs/index.md))
 
@@ -32,16 +36,17 @@ corrupted_text, wer, cer, effective_cer = engine.corrupt_text(
 print(corrupted_text, f"WER {wer:.2f}, CER {cer:.2f}")
 ```
 
-To learn tables from your own OCR output, pair each ground truth string with its OCR output, aligned character by character, with `@` marking a missing character:
+To learn tables from your own OCR output, align each ground truth string with its OCR output character by character, then learn from the aligned pairs:
 
 ```python
-from scrambledtext import CorruptionEngine, ProbabilityDistributions
+from scrambledtext import CorruptionEngine, ProbabilityDistributions, align_texts
 
-probs = ProbabilityDistributions([
-    ("This is a sample.", "Th1s iz a sampl3."),  # substitutions only
-    ("Another example.", "An0ther examp1e@"),    # the final '.' was deleted
-    ("Hello@ world", "Hello, world"),            # a ',' was inserted
-])
+pairs = [
+    ("This is a sample.", "Th1s iz a sampl3."),
+    ("Another example.", "An0ther examp1e"),  # the final '.' was lost
+    ("Hello world", "Hello, world"),          # a ',' was inserted
+]
+probs = ProbabilityDistributions([align_texts(gt, ocr) for gt, ocr in pairs])
 probs.save_to_json("probabilities.json")
 
 engine = CorruptionEngine.from_distributions(probs, target_wer=0.5, target_cer=0.15, seed=42)
