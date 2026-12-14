@@ -320,7 +320,10 @@ class TestCorruptionEngine(unittest.TestCase):
             cond, {"default": {"c": 1}}, {"default": {"c": 1}},
             target_wer=0.5, target_cer=0.2, seed=0,
         )
-        out, wer, _, _ = engine.corrupt_text("aaa b aaa b")
+        with warnings.catch_warnings():
+            # Only the two b words can change, so target_cer is out of reach: checked below
+            warnings.simplefilter("ignore", RuntimeWarning)
+            out, wer, _, _ = engine.corrupt_text("aaa b aaa b")
         self.assertEqual(out.split()[0::2], ["aaa", "aaa"])
         self.assertAlmostEqual(wer, 0.5)
         with warnings.catch_warnings(record=True) as caught:

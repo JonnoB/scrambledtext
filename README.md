@@ -6,18 +6,18 @@
 
 It was developed for the paper "[Scrambled text: training Language Models to correct OCR errors using synthetic data](https://doi.org/10.1007/s10032-025-00522-0)".
 
-Each character passes through the Markov network below, whose transition probabilities are learned per character from aligned OCR and ground truth text (see [how corruption works](docs/how-it-works.md)):
+Each character passes through the Markov network below, whose transition probabilities are learned per character from aligned OCR and ground truth text (see [how corruption works](https://scrambledtext.the3tc.ai/how-it-works/)):
 
-![The corruption network](docs/images/corruption_network.png)
+![The corruption network](https://raw.githubusercontent.com/THE-3TC/scrambledtext/main/docs/images/corruption_network.png)
 
-**Documentation: <https://scrambledtext.the3tc.ai/>** (source in [`docs/`](docs/index.md))
+**Documentation: <https://scrambledtext.the3tc.ai/>** (source in [`docs/`](https://github.com/THE-3TC/scrambledtext/tree/main/docs))
 
 ## Installation
 
 The library is not on PyPI yet. Install it from GitHub:
 
 ```bash
-python -m pip install git+https://github.com/THE-3TC/scrambledtext
+python -m pip install scrambledtext
 ```
 
 ## Quick start
@@ -53,7 +53,7 @@ engine = CorruptionEngine.from_distributions(probs, target_wer=0.5, target_cer=0
 print(engine.corrupt_text("This is a sample text to be corrupted."))
 ```
 
-See the documentation for [how corruption works](docs/how-it-works.md), [how the WER and CER targets are met](docs/targeting.md), and [recipes](docs/recipes.md).
+See the documentation for [how corruption works](https://scrambledtext.the3tc.ai/how-it-works/), [how the WER and CER targets are met](https://scrambledtext.the3tc.ai/targeting/), and [recipes](https://scrambledtext.the3tc.ai/recipes/).
 
 ## Development
 
@@ -71,8 +71,8 @@ If this library is helpful in your work, please cite the article published in th
 
 Scrambled text: training Language Models to correct OCR errors using synthetic data. <https://doi.org/10.1007/s10032-025-00522-0>
 
-The paper used version 0.1 of this library; see [Citation and reproducing the paper](docs/citation.md).
+The paper used version 0.1 of this library; see [Citation and reproducing the paper](https://scrambledtext.the3tc.ai/citation/).
 
 ## License
 
-This project is licensed under the MIT License; see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License; see the [LICENSE](https://github.com/THE-3TC/scrambledtext/blob/main/LICENSE) file for details.
