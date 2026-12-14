@@ -7,3 +7,6 @@ site/
 docs/generated/
 docs/images/generated/
 /data
+
+# Secrets, e.g. PyPI tokens
+.env
