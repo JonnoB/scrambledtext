@@ -1,102 +1,78 @@
 # scrambledtext
 
-A Python library for creating synthetic corrupted OCR text using a Markov process.
+**Synthetic OCR errors from a Markov model learned from real OCR output.**
 
-# Overview
+`scrambledtext` corrupts clean text so that it looks like the output of optical character recognition (OCR). It learns how each character tends to go wrong (substituted, deleted, or followed by stray characters) from pairs of ground truth text and real OCR output, then applies those errors to any text at the word error rate (WER) and character error rate (CER) you ask for. It needs Python 3.10+ and one dependency, [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz).
 
-The `scrambledtext` library provides tools to simulate OCR (Optical Character Recognition) errors in text by applying various types of corruptions such as character substitutions, deletions, and insertions. It uses probability distributions derived from aligned text pairs to generate realistic OCR-like errors. It is simple, containing only a handful of functions and classes, and is dependent only on libraries that come with the base installation of Python.
+It was developed for the paper "[Scrambled text: training Language Models to correct OCR errors using synthetic data](https://doi.org/10.1007/s10032-025-00522-0)".
 
-The library was developed for the paper "[Scrambled text: training Language Models to correct OCR errors using synthetic data](https://arxiv.org/abs/2409.19735)" The code for this paper can be found at [scrambledtext_analysis](https://github.com/JonnoB/scrambledtext_analysis) and [training_lms_with_synthetic_data](https://github.com/JonnoB/training_lms_with_synthetic_data)
+Each character passes through the Markov network below, whose transition probabilities are learned per character from aligned OCR and ground truth text (see [how corruption works](docs/how-it-works.md)):
 
-The library uses character-aligned parallel texts to create the conditional 1-gram transmission distributions for a Markov process. The created character transfer probabilities are 
+![The corruption network](docs/images/corruption_network.png)
 
-- **Correct**: The character passes through the network unchanged
-- **Substitute**: The character is substituted using the probability distribution specific to that character. If that character is not present in the conditional probability table, the mean transmission probability for the training set is used
-- **Insert**: A new character is inserted after the character currently passing through the process. The new character has a probability distribution specific to the character in the process. If that character is not present in the conditional probability table, the mean transmission probability for the training set is used
-- **Delete**: The character is deleted
+**Documentation: <https://scrambledtext.the3tc.ai/>** (source in [`docs/`](docs/index.md))
 
-A diagram of the Markov process/network is shown below
+## Installation
 
-![corruption_network](https://github.com/user-attachments/assets/257d6e57-08dd-447d-8fd9-c86b7a2cde8f)
+The library is not on PyPI yet. Install it from GitHub:
 
-
-The transmission probabilities are learnt from line-aligned text. A valuable library for creating line-aligned text is [genelog](https://github.com/microsoft/genalog). Although `scrambledtext` was developed for English, the library is language and script agnostic, as the functions are a general Markov process that acts as a simple simulator for the kind of errors observed in OCR.
-
-# Features
-
-- Calculate probability distributions for text alignment errors
-- Generate synthetic corrupted text based on learned error patterns
-- Adjust corruption levels to target specific Word Error Rates (WER) and Character Error Rates (CER)
-- Save and load probability distributions to/from JSON files
-
-# Installation
-The library is not available on PyPi but can be installed directly from github using
-
-`python -m pip install git+https://github.com/JonnoB/scrambledtext`
-
-# Usage
-
-There are two main ways to use the library, generating the corruption tables or corrupting text. See below for examples
-
-
-## Calculating Corruption Probabilities
-
-```
-# Prepare aligned text pairs (ground truth and noisy text)
-aligned_texts = [
-    ("This is a sample.", "Th1s iz a sampl3."),
-    ("Another example.", "An0ther examp1e"),
-    # ... more aligned text pairs ...
-]
-
-# Calculate probability distributions
-probs = ProbabilityDistributions(aligned_texts)
-
-# Save the calculated probabilities to a JSON file
-probs.save_to_json('probabilities.json')
-
+```bash
+python -m pip install git+https://github.com/JonnoB/scrambledtext
 ```
 
-## Corrupting Text
+## Quick start
 
-```
+The library ships with error tables learnt from English archival newspapers:
 
-from scrambledtext import ProbabilityDistributions, CorruptionEngine
+```python
+from scrambledtext import CorruptionEngine, load_example_distribs
 
-# Load pre-calculated probability distributions
-probs = ProbabilityDistributions.load_from_json('probabilities.json')
-
-# Create a corruption engine
-engine = CorruptionEngine(
-    probs.conditional,
-    probs.substitutions,
-    probs.insertions,
-    target_wer=0.2,
-    target_cer=0.1
+engine = CorruptionEngine.from_distributions(
+    load_example_distribs(), target_wer=0.2, target_cer=0.05, seed=42
 )
-
-# Corrupt some text
-original_text = "This is a sample text to be corrupted."
-corrupted_text, actual_wer, actual_cer, effective_cer = engine.corrupt_text(original_text)
-
-print(f"Original: {original_text}")
-print(f"Corrupted: {corrupted_text}")
-print(f"Actual WER: {actual_wer:.2f}")
-print(f"Actual CER: {actual_cer:.2f}")
-print(f"Effective CER: {effective_cer:.2f}")
-
+corrupted_text, wer, cer, effective_cer = engine.corrupt_text(
+    "It was the best of times, it was the worst of times."
+)
+print(corrupted_text, f"WER {wer:.2f}, CER {cer:.2f}")
 ```
 
+To learn tables from your own OCR output, align each ground truth string with its OCR output character by character, then learn from the aligned pairs:
 
-# License
+```python
+from scrambledtext import CorruptionEngine, ProbabilityDistributions, align_texts
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+pairs = [
+    ("This is a sample.", "Th1s iz a sampl3."),
+    ("Another example.", "An0ther examp1e"),  # the final '.' was lost
+    ("Hello world", "Hello, world"),          # a ',' was inserted
+]
+probs = ProbabilityDistributions([align_texts(gt, ocr) for gt, ocr in pairs])
+probs.save_to_json("probabilities.json")
 
-# Citing this repo
+engine = CorruptionEngine.from_distributions(probs, target_wer=0.5, target_cer=0.15, seed=42)
+print(engine.corrupt_text("This is a sample text to be corrupted."))
+```
 
-If this repo is helpful in your work, please cite the article published in the International Journal on Document Analysis and Recognition (IJDAR).
+See the documentation for [how corruption works](docs/how-it-works.md), [how the WER and CER targets are met](docs/targeting.md), and [recipes](docs/recipes.md).
 
-Scrambled text: training Language Models to correct OCR errors using synthetic data: https://doi.org/10.1007/s10032-025-00522-0
+## Development
 
-# To Do
-- Create aligned demo text
+```bash
+python -m unittest discover -s tests          # tests
+python -m pip install ".[docs]"                # docs tools (Python 3.11+)
+python docs/scripts/check_examples.py          # run every code example in the docs and README
+python docs/scripts/make_figures.py            # generated figures and tables
+zensical serve                                 # preview the docs at http://localhost:8000
+```
+
+## Citation
+
+If this library is helpful in your work, please cite the article published in the International Journal on Document Analysis and Recognition (IJDAR):
+
+Scrambled text: training Language Models to correct OCR errors using synthetic data. <https://doi.org/10.1007/s10032-025-00522-0>
+
+The paper used version 0.1 of this library; see [Citation and reproducing the paper](docs/citation.md).
+
+## License
+
+This project is licensed under the MIT License; see the [LICENSE](LICENSE) file for details.

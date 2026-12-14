@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scrambledtext"
+version = "0.2.0"
+description = "A library for creating synthetic corrupted OCR text using a Markov process"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Jonathan Bourne" }]
+requires-python = ">=3.10"
+dependencies = ["rapidfuzz>=3.0"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Topic :: Text Processing",
+]
+
+[project.optional-dependencies]
+docs = [
+    "zensical>=0.1.6,<0.2; python_version >= '3.11'",  # pinned: the config format may still change
+    "mkdocstrings-python>=2.0",
+    "matplotlib>=3.7",
+    "seaborn>=0.13",
+]
+
+[project.urls]
+Homepage = "https://github.com/JonnoB/scrambledtext"
+Documentation = "https://scrambledtext.the3tc.ai/"
+Paper = "https://doi.org/10.1007/s10032-025-00522-0"
+
+[tool.setuptools]
+packages = ["scrambledtext"]
+
+[tool.setuptools.package-data]
+scrambledtext = ["corruption_distribs.json", "junk_distribs.json", "example_ocr.json.gz"]
