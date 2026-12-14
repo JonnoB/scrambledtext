@@ -19,6 +19,7 @@ nav = [
   { "API reference" = [
     { "Corrupting text" = "reference/corruption.md" },
     { "Error tables" = "reference/tables.md" },
+    { "Junk" = "reference/junk.md" },
     { "Error rates" = "reference/metrics.md" },
   ] },
   { "Changelog" = "changelog.md" },

@@ -844,12 +844,19 @@ class CharacterCorruptionEngine:
             The corrupted text, or `text` unchanged if none of its non-whitespace characters can
                 have an error.
         """
+        chars = [
+            i for i, c in enumerate(text) if not (c in self.protected_chars or c.isspace())
+        ]
+        if not chars:
+            return text
+        last = chars[-1]
         positions, weights = [], []
         survive = 1.0  # Probability that every earlier character was kept
-        for i, char in enumerate(text):
-            if char in self.protected_chars or char.isspace():
-                continue
-            error = 1 - self.action_probs(char)["correct"]
+        for i in chars:
+            probs = self.action_probs(text[i])
+            # Whitespace inserted after the last character leaves the word as it was
+            insert = probs["insert"] * (1 - self._whitespace_share(text[i]) if i == last else 1)
+            error = probs["substitute"] + probs["delete"] + insert
             if error > 0:
                 positions.append(i)
                 weights.append(survive * error)
@@ -859,20 +866,32 @@ class CharacterCorruptionEngine:
 
         first = self.rng.choices(positions, weights=weights)[0]
         probs = self.action_probs(text[first])
+        insert = probs["insert"] * (1 - self._whitespace_share(text[first]) if first == last else 1)
         char = Character(text[first])
         char.state = self.rng.choices(
             _ACTIONS[1:],
-            weights=[probs["substitute"], probs["delete"], probs["insert"]],
+            weights=[probs["substitute"], probs["delete"], insert],
         )[0]
+        if char.state == "Inserted" and first == last:
+            # The first insertion is drawn from the characters other than whitespace
+            options = self.insertion_table.get(text[first], self.insertion_table["default"])
+            visible = {k: v for k, v in options.items() if not k.isspace()}
+            inserted = self.rng.choices(list(visible), weights=list(visible.values()))[0]
+            char.insertions.append(inserted)
+            if not self.continues_insertion(inserted):
+                char.state = "Done"
         # Whitespace before the first error is corrupted as usual; other characters are kept
         prefix = "".join(
             self._corrupt(c) if c.isspace() else c for c in text[:first]
         )
-        return (
-            prefix
-            + "".join(self.process_character(char))
-            + self._corrupt(text[first + 1 :])
-        )
+        output = self.finalize(char) if char.state == "Done" else self.process_character(char)
+        return prefix + "".join(output) + self._corrupt(text[first + 1 :])
+
+    def _whitespace_share(self, char: str) -> float:
+        """The share of insertions after `char` that are whitespace."""
+        options = self.insertion_table.get(char, self.insertion_table["default"])
+        total = sum(options.values())
+        return sum(v for k, v in options.items() if k.isspace()) / total if total else 0.0
 
     def corrupt_characters(self, text: str) -> tuple[str, float]:
         """

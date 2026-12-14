@@ -12,6 +12,12 @@ result is a LoRA adapter, saved to --out.
 from __future__ import annotations
 
 import argparse
+import os
+
+# Transformers 5 can swap in faster kernels downloaded from the Hugging Face Hub. Without a
+# Hub token that download is often rate limited, which stops training part way through, so
+# use the standard PyTorch code. Set USE_HUB_KERNELS=YES to try the Hub kernels.
+os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
 import torch
 from datasets import load_from_disk
@@ -28,15 +34,25 @@ def main():
     parser.add_argument("--out", default="ocr_corrector")
     parser.add_argument("--epochs", type=float, default=1)
     parser.add_argument("--max-steps", type=int, default=-1, help="stop early, e.g. for a test run")
-    parser.add_argument("--lr", type=float, default=2e-4)
+    # The defaults follow the Scrambled Text paper: learning rate 5e-5, rank-stabilised LoRA
+    # with r=64 and alpha=32, and a batch of 16 (8 with 2 accumulation steps), for one epoch
+    parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--max-length", type=int, default=1024, help="tokens per example")
-    parser.add_argument("--lora-r", type=int, default=16)
+    parser.add_argument("--lora-r", type=int, default=64)
+    parser.add_argument("--lora-alpha", type=int, default=32)
+    parser.add_argument(
+        "--rslora", action=argparse.BooleanOptionalAction, default=True,
+        help="rank-stabilised LoRA, which scales by alpha / sqrt(r) instead of alpha / r",
+    )
+    parser.add_argument("--train-examples", type=int, default=None, help="use only the first N")
     args = parser.parse_args()
 
     dataset = load_from_disk(args.data)
     columns = dataset["train"].column_names
+    if args.train_examples:
+        dataset["train"] = dataset["train"].select(range(args.train_examples))
     train = dataset["train"].map(to_prompt_completion, remove_columns=columns)
     validation = dataset["validation"].map(to_prompt_completion, remove_columns=columns)
 
@@ -63,7 +79,8 @@ def main():
     )
     lora = LoraConfig(
         r=args.lora_r,
-        lora_alpha=2 * args.lora_r,
+        lora_alpha=args.lora_alpha,
+        use_rslora=args.rslora,
         lora_dropout=0.05,
         target_modules="all-linear",
         task_type="CAUSAL_LM",

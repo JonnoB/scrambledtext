@@ -10,6 +10,7 @@ numbers and figures always show what the installed library does.
 
 from __future__ import annotations
 
+import csv
 import gzip
 import json
 import statistics
@@ -22,12 +23,14 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import matplotlib.ticker  # noqa: E402
+import pandas as pd  # noqa: E402
+import seaborn as sns  # noqa: E402
 
 from scrambledtext import CorruptionEngine, load_example_distribs, load_example_ocr  # noqa: E402
 
 DOCS = Path(__file__).resolve().parents[1]
 TEXT_OUT = DOCS / "generated"
-RESULTS = DOCS / "data" / "corrector_results"  # evaluate_corrector.py output, committed
+RESULTS = DOCS / "data" / "corrector_results.csv"  # from collect_results.py, committed
 ADVERT_PAGE = "TTW-1867-12-21_page_12"  # small-print adverts that Tesseract cannot read
 IMAGE_OUT = DOCS / "images" / "generated"
 RUNS = 40
@@ -47,17 +50,18 @@ PASSAGE = (
 )
 SENTENCE = "It was the best of times, it was the worst of times."
 
-# Reference palette (dataviz skill), slots 1-3, light and dark steps
+# Matplotlib's default palette (tab10), first three colours, in both themes
+TAB10 = ["#1f77b4", "#ff7f0e", "#2ca02c"]
 THEMES = {
     "light": {
-        "series": ["#257de0", "#f47230", "#00b894"],
+        "series": TAB10,
         "surface": "#ffffff",
         "text": "#191919",
         "muted": "#666666",
         "grid": "#e5e5e5",
     },
     "dark": {
-        "series": ["#338ced", "#e76624", "#00a888"],
+        "series": TAB10,
         "surface": "#191919",
         "text": "#efefef",
         "muted": "#9c9c9c",
@@ -87,86 +91,78 @@ def measure(tables, target_wer, target_cer, seed=0):
 
 
 def plot(results, theme_name):
-    theme = THEMES[theme_name]
-    fig, axes = plt.subplots(1, 2, figsize=(9, 4.2), dpi=160)
-    fig.patch.set_alpha(0)
+    theme = use_theme(theme_name)
+    fig, axes = plt.subplots(1, 2, figsize=(9, 4.2))
     panels = [
         (axes[0], results["cer"], "Target CER", "Measured CER", "target WER"),
         (axes[1], results["wer"], "Target WER", "Measured WER", "target CER"),
     ]
     for ax, series, xlabel, ylabel, series_name in panels:
-        ax.set_facecolor("none")
-        top = max(max(max(xs), max(ys)) for xs, ys in series.values()) * 1.08
+        data = pd.DataFrame([
+            {"target": x, "measured": y, "series": f"{series_name} {fixed:g}"}
+            for fixed, (xs, ys) in series.items() for x, y in zip(xs, ys)
+        ])
+        top = data[["target", "measured"]].max().max() * 1.08
         ax.plot([0, top], [0, top], color=theme["muted"], lw=1, ls=(0, (4, 3)), zorder=1,
                 label="on target")
-        for colour, (fixed, (xs, ys)) in zip(theme["series"], series.items()):
-            ax.plot(xs, ys, color=colour, lw=2, marker="o", ms=5, zorder=3,
-                    label=f"{series_name} {fixed:g}")
-            ax.annotate(f"{series_name} {fixed:g}", (xs[-1], ys[-1]), xytext=(6, 0),
-                        textcoords="offset points", color=theme["text"], fontsize=10,
-                        va="center")
-        ax.set_xlim(0, top * 1.35)
-        ax.set_ylim(0, top)
-        ax.set_xlabel(xlabel, color=theme["text"], fontsize=11)
-        ax.set_ylabel(ylabel, color=theme["text"], fontsize=11)
-        ax.grid(True, color=theme["grid"], lw=0.8)
-        ax.set_axisbelow(True)
-        for side in ("top", "right"):
-            ax.spines[side].set_visible(False)
-        for side in ("left", "bottom"):
-            ax.spines[side].set_color(theme["muted"])
-        ax.tick_params(colors=theme["muted"], labelcolor=theme["text"], labelsize=10)
-        legend = ax.legend(frameon=False, fontsize=9.5, loc="upper left")
-        for text in legend.get_texts():
-            text.set_color(theme["text"])
-    fig.tight_layout()
-    suffix = "" if theme_name == "light" else "-dark"
-    fig.savefig(IMAGE_OUT / f"targeting{suffix}.png", transparent=True)
-    plt.close(fig)
+        sns.lineplot(data, x="target", y="measured", hue="series", marker="o", lw=2,
+                     markersize=6, markeredgecolor="none", ax=ax)
+        for name, group in data.groupby("series", sort=False):
+            ax.annotate(name, (group["target"].iloc[-1], group["measured"].iloc[-1]),
+                        xytext=(6, 0), textcoords="offset points", fontsize=10, va="center")
+        ax.set(xlim=(0, top * 1.35), ylim=(0, top), xlabel=xlabel, ylabel=ylabel)
+        ax.legend(title=None, fontsize=9.5, loc="upper left")
+    save(fig, "targeting", theme_name)
 
 
-def style_axes(ax, theme, xlabel, ylabel):
-    ax.set_facecolor("none")
-    ax.set_xlabel(xlabel, color=theme["text"], fontsize=11)
-    ax.set_ylabel(ylabel, color=theme["text"], fontsize=11)
-    ax.grid(True, color=theme["grid"], lw=0.8)
-    ax.set_axisbelow(True)
-    for side in ("top", "right"):
-        ax.spines[side].set_visible(False)
-    for side in ("left", "bottom"):
-        ax.spines[side].set_color(theme["muted"])
-    ax.tick_params(colors=theme["muted"], labelcolor=theme["text"], labelsize=10)
+def use_theme(theme_name):
+    """Seaborn's whitegrid style, recoloured for the docs' light or dark theme."""
+    theme = THEMES[theme_name]
+    sns.set_theme(style="whitegrid", palette=theme["series"], rc={
+        "figure.dpi": 160,
+        "figure.facecolor": "none",
+        "axes.facecolor": "none",
+        "savefig.transparent": True,
+        "text.color": theme["text"],
+        "axes.labelcolor": theme["text"],
+        "xtick.color": theme["text"],
+        "ytick.color": theme["text"],
+        "axes.edgecolor": theme["muted"],
+        "grid.color": theme["grid"],
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "legend.frameon": False,
+        "patch.edgecolor": theme["surface"],
+    })
+    return theme
 
 
 def save(fig, name, theme_name):
     fig.tight_layout()
     suffix = "" if theme_name == "light" else "-dark"
-    fig.savefig(IMAGE_OUT / f"{name}{suffix}.png", transparent=True)
+    fig.savefig(IMAGE_OUT / f"{name}{suffix}.png")
     plt.close(fig)
 
 
 def plot_ocr_cer(boxes, theme_name):
     """Histogram of the CER of each box of the example OCR, the advert page stacked on top."""
-    theme = THEMES[theme_name]
-    width = 0.025
-    bins = [i * width for i in range(int(1 / width) + 1)]
-    adverts = [min(b["cer"], 0.999) for b in boxes if b["id"].startswith(ADVERT_PAGE)]
-    others = [min(b["cer"], 0.999) for b in boxes if not b["id"].startswith(ADVERT_PAGE)]
-    fig, ax = plt.subplots(figsize=(9, 3.8), dpi=160)
-    fig.patch.set_alpha(0)
-    ax.hist([others, adverts], bins=bins, stacked=True, color=theme["series"][:2],
-            edgecolor=theme["surface"], linewidth=1.5,
-            label=["text boxes", "small-print advert page"])
+    theme = use_theme(theme_name)
+    data = pd.DataFrame({
+        "cer": [min(b["cer"], 0.999) for b in boxes],
+        "page": ["small-print advert page" if b["id"].startswith(ADVERT_PAGE) else "text boxes"
+                 for b in boxes],
+    })
+    fig, ax = plt.subplots(figsize=(9, 3.8))
+    sns.histplot(data, x="cer", hue="page", hue_order=["text boxes", "small-print advert page"],
+                 multiple="stack", binwidth=0.025, binrange=(0, 1), alpha=1, linewidth=1.5,
+                 ax=ax)
     median = statistics.median(b["cer"] for b in boxes)
     ax.axvline(median, color=theme["muted"], lw=1, ls=(0, (4, 3)))
     ax.annotate(f"median {median:.1%}", (median, ax.get_ylim()[1] * 0.92), xytext=(6, 0),
-                textcoords="offset points", color=theme["text"], fontsize=10)
-    ax.set_xlim(0, 1)
+                textcoords="offset points", fontsize=10)
+    ax.set(xlim=(0, 1), xlabel="CER of the Tesseract OCR", ylabel="Text boxes")
     ax.xaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1, decimals=0))
-    style_axes(ax, theme, "CER of the Tesseract OCR", "Text boxes")
-    legend = ax.legend(frameon=False, fontsize=9.5, loc="upper right")
-    for text in legend.get_texts():
-        text.set_color(theme["text"])
+    sns.move_legend(ax, "upper right", title=None, fontsize=9.5)
     save(fig, "example_ocr_cer", theme_name)
 
 
@@ -207,45 +203,88 @@ def ocr_samples(boxes):
 
 
 def load_results():
-    return [json.loads(p.read_text()) for p in sorted(RESULTS.glob("*.json"))]
+    """
+    The corrector runs in corrector_results.csv, one per system, each with a row per text box
+    holding its scores before (the OCR's) and after correction.
+    """
+    if not RESULTS.exists():
+        return []
+    with open(RESULTS, newline="", encoding="utf-8") as f:
+        table = list(csv.DictReader(f))
+    ocr = {r["box"]: r for r in table if r["system"] == "Tesseract OCR"}
+    runs = {}
+    for r in table:
+        if r["system"] == "Tesseract OCR":
+            continue
+        before = ocr[r["box"]]
+        runs.setdefault(r["system"], []).append({
+            "id": r["box"],
+            "cer_before": float(before["cer"]), "cer_after": float(r["cer"]),
+            "wer_before": float(before["wer"]), "wer_after": float(r["wer"]),
+            "norm_cer_before": float(before["cer_normalised"]), "norm_cer_after": float(r["cer_normalised"]),
+            "norm_wer_before": float(before["wer_normalised"]), "norm_wer_after": float(r["wer_normalised"]),
+        })
+    return [{"label": system, "rows": rows} for system, rows in runs.items()]
 
 
 def results_table(runs):
-    rows = ["| Model | CER | CER reduction | WER | WER reduction |", "|---|---|---|---|---|"]
-    first = runs[0]["summary"]
-    rows.append(f"| Tesseract OCR, uncorrected | {first['cer_before']:.1%} | | {first['wer_before']:.1%} | |")
+    """
+    The median box's CER and WER for the OCR and each model, normalised (lower case, one form
+    of each quote and dash, repeated marks counted once; see the example's
+    `common.normalise`), and how much lower each is than the OCR's. Medians, because a few
+    corrections that ramble on have error rates far above 100%.
+    """
+    def median(rows, key):
+        return statistics.median(r[key] for r in rows)
+
+    def reduction(after, before):
+        return f"{1 - after / before:.0%}".replace("-", "−")
+
+    ocr = runs[0]["rows"]
+    ocr_cer, ocr_wer = median(ocr, "norm_cer_before"), median(ocr, "norm_wer_before")
+    rows = [
+        "| | CER | CER reduction | WER | WER reduction | Boxes improved |",
+        "|---|---|---|---|---|---|",
+        f"| Tesseract OCR | {ocr_cer:.1%} | | {ocr_wer:.1%} | | |",
+    ]
     for run in runs:
-        s = run["summary"]
-        rows.append(f"| {run['label']} | {s['cer_after']:.1%} | {s['cer_reduction']:.0%} | "
-                    f"{s['wer_after']:.1%} | {s['wer_reduction']:.0%} |")
+        cer, wer = median(run["rows"], "norm_cer_after"), median(run["rows"], "norm_wer_after")
+        improved = sum(r["norm_cer_after"] < r["norm_cer_before"] for r in run["rows"]) / len(run["rows"])
+        rows.append(f"| {run['label']} | {cer:.1%} | {reduction(cer, ocr_cer)} | {wer:.1%} | "
+                    f"{reduction(wer, ocr_wer)} | {improved:.0%} |")
     return "\n".join(rows)
 
 
 def plot_results(runs, theme_name):
-    """For each run, the CER of each box before and after correction."""
-    theme = THEMES[theme_name]
-    fig, axes = plt.subplots(1, len(runs), figsize=(4.2 * len(runs) + 0.6, 4.4), dpi=160,
-                             sharex=True, sharey=True, squeeze=False)
-    fig.patch.set_alpha(0)
-    floor = 1e-3  # a perfect correction has a CER of 0, drawn at this floor
-    for ax, run in zip(axes[0], runs):
-        # Corrections that ramble can have a CER above 100%: pin them to the top edge
-        before = [min(max(r["cer_before"], floor), 1.9) for r in run["rows"]]
-        after = [min(max(r["cer_after"], floor), 1.9) for r in run["rows"]]
-        ax.plot([floor, 2], [floor, 2], color=theme["muted"], lw=1, ls=(0, (4, 3)), zorder=1)
-        ax.scatter(before, after, s=16, color=theme["series"][0], edgecolor=theme["surface"],
-                   linewidth=0.6, zorder=3)
-        better = sum(r["cer_after"] < r["cer_before"] for r in run["rows"]) / len(run["rows"])
-        ax.set_xscale("log")
-        ax.set_yscale("log")
-        ax.set_xlim(floor * 0.8, 2)
-        ax.set_ylim(floor * 0.8, 2)
-        ax.set_title(run["label"], color=theme["text"], fontsize=11, loc="left")
-        ax.text(0.97, 0.04, f"{better:.0%} of boxes improved\n(below the line)",
-                transform=ax.transAxes, ha="right", va="bottom", color=theme["text"], fontsize=9.5)
-        for axis in (ax.xaxis, ax.yaxis):
-            axis.set_major_formatter(matplotlib.ticker.PercentFormatter(1, decimals=1))
-        style_axes(ax, theme, "CER before correction", "CER after correction" if ax is axes[0][0] else "")
+    """
+    Bar chart of the median normalised CER over the text boxes: the OCR, then for each model
+    size the base, fine-tuned and fine-tuned-with-junk models.
+    """
+    theme = use_theme(theme_name)
+    stages = ["base", "fine-tuned", "fine-tuned with junk"]
+    ocr_label = "Tesseract OCR"
+    ocr = statistics.median(r["norm_cer_before"] for r in runs[0]["rows"])
+    data = pd.DataFrame([
+        {"model": run["label"].split(" ")[0], "stage": run["label"].split(" ", 1)[1],
+         "cer": statistics.median(r["norm_cer_after"] for r in run["rows"])}
+        for run in runs
+    ])
+    order = [ocr_label, *data["model"].unique()]
+    width = 0.8 / len(stages)
+
+    fig, ax = plt.subplots(figsize=(8.6, 4.6))
+    sns.barplot(pd.DataFrame({"model": [ocr_label], "cer": [ocr]}), x="model", y="cer",
+                order=order, color=theme["muted"], width=width, linewidth=1.5, saturation=1, ax=ax)
+    sns.barplot(data, x="model", y="cer", hue="stage", order=order, hue_order=stages,
+                linewidth=1.5, saturation=1, ax=ax)
+    for bars in ax.containers:
+        ax.bar_label(bars, fmt=lambda v: f"{v:.1%}", padding=3, fontsize=9)
+    ax.axhline(ocr, color=theme["muted"], lw=1, ls="--", zorder=0)
+    ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1, decimals=0))
+    ax.set(xlabel="", ylabel="Median CER over the text boxes (normalised)")
+    ax.grid(False, axis="x")
+    sns.move_legend(ax, "upper center", bbox_to_anchor=(0.5, 1.12), ncol=3, title=None,
+                    fontsize=10)
     save(fig, "corrector_results", theme_name)
 
 
@@ -304,18 +343,12 @@ def main():
     if runs:
         for theme in THEMES:
             plot_results(runs, theme)
-        (TEXT_OUT / "corrector_results.md").write_text(
-            results_table(runs)
-            + "\n\n![CER of each text box before and after correction]"
-            "(images/generated/corrector_results.png#only-light)\n"
-            "![CER of each text box before and after correction]"
-            "(images/generated/corrector_results-dark.png#only-dark)\n\n"
-            "Each point is a text box; points below the dashed line were improved by the "
-            "correction.\n"
-        )
+        # The plot is linked from the page itself: a link in a snippet would be resolved
+        # from docs/generated/
+        (TEXT_OUT / "corrector_results.md").write_text(results_table(runs) + "\n")
     else:
         (TEXT_OUT / "corrector_results.md").write_text(
-            "*No results yet: add `evaluate_corrector.py` output to `docs/data/corrector_results/`.*\n"
+            "*No results yet: add `evaluate_corrector.py` output to `docs/data/corrector_results.csv` with `collect_results.py`.*\n"
         )
 
     (TEXT_OUT / "accuracy.md").write_text(accuracy_table(tables) + "\n")

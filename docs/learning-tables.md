@@ -127,12 +127,44 @@ replacement character's own `P(I|x)` decides whether a run follows (see
 version 2, in which `P(I|x)` counts insertion runs. Files from earlier versions still load. Their `P(I|x)` counts inserted characters, so it
 can be above 1; the engine normalises each row before use.
 
+## Learning junk
+
+Runs of junk, the marks an OCR engine reads from specks and rules (see
+[how corruption works](how-it-works.md#junk-a-second-pass)), are learnt from the same
+aligned text into a table of their own. Learn it line by line: the rates at the start and
+end of a line are counted per pair. To keep junk out of the character tables, so that using
+both does not count it twice, strip it from each pair with
+[`strip_junk`][scrambledtext.strip_junk]:
+
+```python
+from scrambledtext import JunkDistributions, strip_junk
+
+line_pairs = [
+    ("The Treasury has issued", "The Treasury has issued . : ,"),
+    ("a statement on the", "a statement on tho"),
+]
+aligned_lines = [align_texts(gt, ocr, gap_char="@") for gt, ocr in line_pairs]
+junk_table = JunkDistributions(aligned_lines, gap_char="@")
+line_probs = ProbabilityDistributions(
+    [strip_junk(gt, ocr, gap_char="@") for gt, ocr in aligned_lines], gap_char="@"
+)
+print(junk_table.rates())
+junk_table.save_to_json("my_junk.json")
+```
+
 ## Rebuilding the bundled tables
 
 [`scripts/build_tables.py`](https://github.com/JonnoB/scrambledtext/blob/main/scripts/build_tables.py)
-builds the bundled tables from OverProof evaluation datasets 2 and 3, which you download
-separately. It shows how to prepare real data: the OverProof files are line aligned and
-are aligned line by line, while whole articles are aligned at once for BLN600.
+builds the bundled tables, and the junk table, from OverProof evaluation datasets 2 and 3,
+which you download separately. It shows how to prepare real data: the OverProof files are
+line aligned and are aligned line by line, while whole articles are aligned at once for
+BLN600. Two things in OverProof's lines are not character errors and are taken out first:
+
+- Where a word is hyphenated across two lines, the ground truth has the whole word on the
+  first line, while the OCR has its second part at the start of the next. Left alone, that
+  part counts as an insertion on one line and the missing letters as deletions on the
+  other. The script moves it back up to the OCR line above.
+- Runs of junk go into the junk table and are stripped from the pairs.
 
 ```bash
 python scripts/build_tables.py --out my_tables.json

@@ -1,27 +1,36 @@
 #!/usr/bin/env bash
-# Run the whole example: make the data, then for each model train a corrector and score
-# the base and fine-tuned model on the bundled real OCR.
+# Run the whole example: make the data, then for each model and layout train a corrector
+# and score the base and fine-tuned model on the bundled real OCR.
 #
 #   ./run.sh                 # Qwen2.5-1.5B only (a 24 GB GPU is enough)
 #   ./run.sh 1.5B 7B         # the size comparison in the docs (7B needs a 48 GB GPU)
 #   ./run.sh Qwen/Qwen2.5-3B-Instruct    # any chat model on the Hub, by its full name
+#   LAYOUTS="paragraphs lines" ./run.sh 1.5B 7B   # also compare text layouts
 #
 # A Qwen2.5 size is short for Qwen/Qwen2.5-<size>-Instruct. Models of 7B and up train with
-# a smaller batch (2, with 8 accumulation steps: the same effective batch of 16). Extra
-# arguments for each step can be passed in DATA_ARGS, TRAIN_ARGS and EVAL_ARGS, e.g.
+# a smaller batch (2, with 8 accumulation steps: the same effective batch of 16).
+# LAYOUTS is "paragraphs" by default: the OCR's lines are joined before correction. "lines"
+# keeps them, and trains on text wrapped into short column lines.
+# Extra arguments for each step can be passed in DATA_ARGS, TRAIN_ARGS and EVAL_ARGS, e.g.
 # TRAIN_ARGS="--max-steps 50" or EVAL_ARGS="--n 50".
-# The dataset is made once and reused: delete ocr_dataset/ to make it again, for example
-# after a quick test with a small DATA_ARGS. Results go to results/.
+# TAG names a variant, so that its dataset, model and results sit beside the default ones:
+#   TAG=nojunk DATA_ARGS="--junk 0" ./run.sh 1.5B 7B   # train without junk, to compare
+# Each dataset is made once and reused: delete ocr_dataset_<layout>/ to make it again, for
+# example after a quick test with a small DATA_ARGS. Results go to results/.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 if [ $# -eq 0 ]; then
   set -- 1.5B
 fi
+layouts="${LAYOUTS:-paragraphs}"
+tag="${TAG:+_$TAG}"  # "_nojunk" for TAG=nojunk, nothing without a TAG
 
-if [ ! -d ocr_dataset ]; then
-  python make_dataset.py --out ocr_dataset ${DATA_ARGS:-}
-fi
+for layout in $layouts; do
+  if [ ! -d "ocr_dataset_$layout$tag" ]; then
+    python make_dataset.py --layout "$layout" --out "ocr_dataset_$layout$tag" ${DATA_ARGS:-}
+  fi
+done
 mkdir -p results
 
 for model in "$@"; do
@@ -36,12 +45,19 @@ for model in "$@"; do
     batch="--batch-size 2 --grad-accum 8"
   fi
 
-  echo "=== $name"
-  python train.py --model "$model" --data ocr_dataset --out "correctors/$name" $batch ${TRAIN_ARGS:-}
-  python evaluate_corrector.py --model "$model" --label "$name base" --out "results/${name}_base.json" ${EVAL_ARGS:-}
-  python evaluate_corrector.py --model "$model" --adapter "correctors/$name" \
-    --label "$name fine-tuned" --out "results/${name}_tuned.json" ${EVAL_ARGS:-}
+  for layout in $layouts; do
+    run="${name}_${layout}${tag}"
+    echo "=== $run"
+    python train.py --model "$model" --data "ocr_dataset_$layout$tag" --out "correctors/$run" $batch ${TRAIN_ARGS:-}
+    base="results/${name}_${layout}_base.json"
+    if [ ! -f "$base" ]; then  # the base model is scored once, whatever the TAG
+      python evaluate_corrector.py --model "$model" --layout "$layout" \
+        --label "$name base, $layout" --out "$base" ${EVAL_ARGS:-}
+    fi
+    python evaluate_corrector.py --model "$model" --adapter "correctors/$run" --layout "$layout" \
+      --label "$name fine-tuned, $layout${TAG:+, $TAG}" --out "results/${run}_tuned.json" ${EVAL_ARGS:-}
+  done
 done
 
-echo "Scores are in results/. For the docs, copy the .json files (not the _corrections.jsonl"
-echo "files) into docs/data/corrector_results/."
+echo "Scores are in results/. For the docs, run (from the repository root):"
+echo "  python docs/scripts/collect_results.py examples/ocr_correction/results"

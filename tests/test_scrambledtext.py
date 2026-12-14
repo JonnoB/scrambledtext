@@ -448,5 +448,85 @@ class TestCorruptionEngine(unittest.TestCase):
             CorruptionEngine({}, {"default": {}}, {"default": {}})
 
 
+class TestJunk(unittest.TestCase):
+    def test_is_junk(self):
+        for run in (" ^ ... I", "I |!", ". : ,", "-\"^ ., .;"):
+            self.assertTrue(scrambledtext.is_junk(run), run)
+        for run in ("prove", "ab", "..", "tracta, ", "ee ee"):
+            self.assertFalse(scrambledtext.is_junk(run), run)
+
+    def test_find_and_strip(self):
+        a, b = align_texts("The cat sat.", "The ^|: cat sat.", gap_char="@")
+        (start, end), = scrambledtext.find_junk(a, b)
+        self.assertEqual(b[start:end], "^|:")
+        self.assertEqual(scrambledtext.strip_junk(a, b), ("The cat sat.", "The cat sat."))
+        # Insertions that are not junk stay
+        a, b = align_texts("The cat sat.", "The cart sat.", gap_char="@")
+        self.assertEqual(scrambledtext.strip_junk(a, b), (a, b))
+
+    def learned(self):
+        pairs = [
+            ("A line here.", ". : , A line here."),   # start
+            ("Another line.", "Another line. |!;"),    # end
+            ("One two three", "One ;:. two three"),    # middle
+            ("Clean line", "Clean line"),
+        ]
+        return scrambledtext.JunkDistributions(
+            (align_texts(gt, ocr, gap_char="@") for gt, ocr in pairs), gap_char="@"
+        )
+
+    def test_learn_rates(self):
+        junk = self.learned()
+        self.assertEqual(junk.lines, 4)
+        self.assertEqual(dict(junk.places), {"start": 1, "end": 1, "middle": 1})
+        rates = junk.rates()
+        self.assertAlmostEqual(rates["start"], 1 / 4)
+        self.assertAlmostEqual(rates["end"], 1 / 4)
+        self.assertAlmostEqual(rates["middle"], 1 / junk.word_gaps)
+
+    def test_round_trip(self):
+        junk = self.learned()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "junk.json")
+            junk.save_to_json(path)
+            again = scrambledtext.JunkDistributions.load_from_json(path)
+        self.assertEqual(again.to_dict(), junk.to_dict())
+
+    def test_inserter(self):
+        junk = self.learned()
+        text = "one two three\n\nfour five six\nseven"
+        self.assertEqual(scrambledtext.JunkInserter(junk, strength=0, seed=1).insert(text), text)
+        a = scrambledtext.JunkInserter(junk, strength=2, seed=3).insert(text)
+        b = scrambledtext.JunkInserter(junk, strength=2, seed=3).insert(text)
+        self.assertEqual(a, b)
+        self.assertEqual(a.split("\n")[1], "")  # line structure and empty lines kept
+        self.assertEqual(len(a.split("\n")), 4)
+        # Taking the junk back out leaves the words
+        words = set(text.split())
+        self.assertTrue(words <= set(a.split()))
+
+    def test_strength_scales_rate(self):
+        junk = self.learned()
+        lines = "\n".join(["alpha beta"] * 2000)
+        counts = []
+        for strength in (1, 2):
+            out = scrambledtext.JunkInserter(junk, strength=strength, seed=0).insert(lines)
+            counts.append(sum(not line.startswith("alpha") for line in out.split("\n")))
+        self.assertAlmostEqual(counts[0] / 2000, 0.25, delta=0.03)
+        self.assertAlmostEqual(counts[1] / 2000, 0.5, delta=0.03)
+
+    def test_runs_are_junk(self):
+        inserter = scrambledtext.JunkInserter(scrambledtext.load_example_junk(), seed=0)
+        runs = [inserter.sample_run() for _ in range(500)]
+        self.assertGreater(sum(scrambledtext.is_junk(r) for r in runs) / len(runs), 0.8)
+
+    def test_bundled(self):
+        junk = scrambledtext.load_example_junk()
+        rates = junk.rates()
+        self.assertGreater(sum(junk.places.values()), 50)
+        self.assertGreater(rates["end"], rates["start"])
+        self.assertTrue(all(0 < r < 0.05 for r in rates.values()))
+
+
 if __name__ == "__main__":
     unittest.main()

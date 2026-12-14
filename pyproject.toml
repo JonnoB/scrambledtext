@@ -23,6 +23,7 @@ docs = [
     "zensical>=0.1.6,<0.2; python_version >= '3.11'",  # pinned: the config format may still change
     "mkdocstrings-python>=2.0",
     "matplotlib>=3.7",
+    "seaborn>=0.13",
 ]
 
 [project.urls]
@@ -34,4 +35,4 @@ Paper = "https://doi.org/10.1007/s10032-025-00522-0"
 packages = ["scrambledtext"]
 
 [tool.setuptools.package-data]
-scrambledtext = ["corruption_distribs.json", "example_ocr.json.gz"]
+scrambledtext = ["corruption_distribs.json", "junk_distribs.json", "example_ocr.json.gz"]

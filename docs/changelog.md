@@ -31,6 +31,8 @@ so results will not exactly match those of the paper's code.
   probability `P(I|x')`, now capped at `MAX_ERROR_RATE` so that every run ends.
 - `corrupt_text` crashed on empty text and on `target_wer=0`, and dropped leading
   whitespace.
+- A word chosen to change could come out unchanged when its error was whitespace inserted
+  after its last character.
 
 ### Changed
 
@@ -41,7 +43,9 @@ so results will not exactly match those of the paper's code.
 - The returned WER and CER are measured with the edit distance.
 - Tables for unseen characters are weighted by character frequency.
 - The bundled tables were rebuilt with the corrected estimator, from OverProof evaluation
-  datasets 2 and 3 only. BLN600 is no longer included because of its CC BY-NC-ND licence;
+  datasets 2 and 3 only, with words hyphenated across lines rejoined (OverProof's ground
+  truth puts the whole word on the first line, which counted as errors) and junk moved to
+  its own table. BLN600 is no longer included because of its CC BY-NC-ND licence;
   `scripts/build_tables.py` can add it to tables for your own use.
 
 ### Added
@@ -57,6 +61,10 @@ so results will not exactly match those of the paper's code.
   (`examples/ocr_correction`).
 - `align_texts`, which aligns ground truth and OCR text for `ProbabilityDistributions`,
   replacing the unmaintained genalog library.
+- A second, optional pass for OCR junk, the runs of marks read from specks and rules:
+  `JunkDistributions` learns where junk appears and what it looks like from aligned lines,
+  and `JunkInserter` adds it to text. A junk table learnt from the same OverProof data is
+  bundled (`load_example_junk`).
 - Tests, continuous integration and this documentation.
 
 ## 0.1
