@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0
+## 0.2.0 (2026-12-14)
 
 A review of the library fixed several bugs, made the WER and CER targets accurate, and
 added tests and documentation. **Output for a given seed and settings differs from 0.1**,

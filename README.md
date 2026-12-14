@@ -14,11 +14,13 @@ Each character passes through the Markov network below, whose transition probabi
 
 ## Installation
 
-The library is not on PyPI yet. Install it from GitHub:
+Install it from [PyPI](https://pypi.org/project/scrambledtext/):
 
 ```bash
 python -m pip install scrambledtext
 ```
+
+or, in a uv project, `uv add scrambledtext`.
 
 ## Quick start
 
