@@ -2,8 +2,8 @@
 site_name = "scrambledtext"
 site_description = "Synthetic OCR errors from a Markov model learned from real OCR output"
 site_url = "https://scrambledtext.the3tc.ai/"
-repo_url = "https://github.com/JonnoB/scrambledtext"
-repo_name = "JonnoB/scrambledtext"
+repo_url = "https://github.com/THE-3TC/scrambledtext"
+repo_name = "THE-3TC/scrambledtext"
 edit_uri = "edit/main/docs/"
 copyright = "The 3TC"
 nav = [
@@ -69,7 +69,7 @@ pymdownx.superfences.custom_fences = [
 ]
 
 [project.plugins.mkdocstrings.handlers.python]
-paths = ["."]
+paths = ["src"]
 
 [project.plugins.mkdocstrings.handlers.python.options]
 docstring_style = "google"

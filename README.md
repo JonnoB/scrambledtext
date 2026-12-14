@@ -17,7 +17,7 @@ Each character passes through the Markov network below, whose transition probabi
 The library is not on PyPI yet. Install it from GitHub:
 
 ```bash
-python -m pip install git+https://github.com/JonnoB/scrambledtext
+python -m pip install git+https://github.com/THE-3TC/scrambledtext
 ```
 
 ## Quick start

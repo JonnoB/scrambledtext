@@ -1,7 +1,7 @@
 # Training an OCR corrector
 
 `scrambledtext` was built to make training data for language models that correct OCR
-errors. The [`examples/ocr_correction`](https://github.com/JonnoB/scrambledtext/tree/main/examples/ocr_correction)
+errors. The [`examples/ocr_correction`](https://github.com/THE-3TC/scrambledtext/tree/main/examples/ocr_correction)
 folder does the whole job in three scripts, with the Hugging Face libraries:
 
 1. **`make_dataset.py`** streams clean text from the Hugging Face Hub and corrupts it with
@@ -22,7 +22,7 @@ The scripts need a GPU to train in reasonable time: a single 24 GB GPU is enough
 default model.
 
 ```bash
-git clone https://github.com/JonnoB/scrambledtext
+git clone https://github.com/THE-3TC/scrambledtext
 cd scrambledtext/examples/ocr_correction
 python -m pip install -r requirements.txt
 ```

@@ -7,7 +7,7 @@
 is not on PyPI yet; install it from GitHub:
 
 ```bash
-python -m pip install git+https://github.com/JonnoB/scrambledtext
+python -m pip install git+https://github.com/THE-3TC/scrambledtext
 ```
 
 ## Corrupt some text

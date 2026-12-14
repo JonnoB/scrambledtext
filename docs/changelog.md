@@ -19,6 +19,12 @@ so results will not exactly match those of the paper's code.
 - Python 3.10 or later is required.
 - [rapidfuzz](https://github.com/rapidfuzz/RapidFuzz) is now a dependency.
 
+### Packaging
+
+- Published on PyPI: `pip install scrambledtext`.
+- The repository moved to [THE-3TC/scrambledtext](https://github.com/THE-3TC/scrambledtext),
+  and the package to a `src/` layout, built with `uv_build`.
+
 ### Fixed
 
 - `import scrambledtext` failed on Python 3.12+ without setuptools.

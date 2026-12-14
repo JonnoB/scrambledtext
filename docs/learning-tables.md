@@ -154,7 +154,7 @@ junk_table.save_to_json("my_junk.json")
 
 ## Rebuilding the bundled tables
 
-[`scripts/build_tables.py`](https://github.com/JonnoB/scrambledtext/blob/main/scripts/build_tables.py)
+[`scripts/build_tables.py`](https://github.com/THE-3TC/scrambledtext/blob/main/scripts/build_tables.py)
 builds the bundled tables, and the junk table, from OverProof evaluation datasets 2 and 3,
 which you download separately. It shows how to prepare real data: the OverProof files are
 line aligned and are aligned line by line, while whole articles are aligned at once for

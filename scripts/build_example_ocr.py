@@ -71,7 +71,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--data", default=os.path.join(repo, "data", "ncsev2"))
     parser.add_argument(
-        "--out", default=os.path.join(repo, "scrambledtext", "example_ocr.json.gz")
+        "--out", default=os.path.join(repo, "src", "scrambledtext", "example_ocr.json.gz")
     )
     args = parser.parse_args()
 

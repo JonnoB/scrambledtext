@@ -1,4 +1,4 @@
-scrambledtext @ git+https://github.com/JonnoB/scrambledtext
+scrambledtext @ git+https://github.com/THE-3TC/scrambledtext
 datasets>=4.0
 transformers>=5.0  # train.py uses the transformers 5 argument names
 trl>=1.0

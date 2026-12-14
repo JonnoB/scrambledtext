@@ -40,7 +40,7 @@ learned and changed how the targets are met (see the [changelog](changelog.md)),
 output differs. To reproduce the paper's results exactly, install version 0.1:
 
 ```bash
-python -m pip install "git+https://github.com/JonnoB/scrambledtext@9a09972"
+python -m pip install "git+https://github.com/THE-3TC/scrambledtext@9a09972"
 ```
 
 Version 0.1 imports `pkg_resources`, which comes with setuptools, so on Python 3.12 or

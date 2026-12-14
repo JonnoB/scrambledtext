@@ -162,10 +162,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--data", default=os.path.join(repo, "data"))
     parser.add_argument(
-        "--out", default=os.path.join(repo, "scrambledtext", "corruption_distribs.json")
+        "--out", default=os.path.join(repo, "src", "scrambledtext", "corruption_distribs.json")
     )
     parser.add_argument(
-        "--junk-out", default=os.path.join(repo, "scrambledtext", "junk_distribs.json")
+        "--junk-out", default=os.path.join(repo, "src", "scrambledtext", "junk_distribs.json")
     )
     parser.add_argument(
         "--bln600", action="store_true", help="also learn from BLN600 (not for redistribution)"
